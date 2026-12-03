@@ -190,35 +190,60 @@ public final class OperationalFileSystem implements AutoCloseable {
 
     public User createUser(Actor actor, String username, String fullName, String primaryGroup,
                            char[] password, char[] confirmation) throws IOException {
-        synchronized (storage) {
-            try (var tx = storage.begin()) {
-                var ids = tx.identities();
-                root(actor, ids);
-                Identity.name(username);
-                Identity.fullName(fullName);
-                checkNewAccount(ids, tx.hierarchy(), username, primaryGroup);
-            }
-        }
-        try (Credential credential = Passwords.establish(password, confirmation)) {
+        return createUser(actor, username, fullName, primaryGroup, password, confirmation, null);
+    }
+
+    /** The coordination lock, when given, is held only around storage phases, never during the KDF. */
+    User createUser(Actor actor, String username, String fullName, String primaryGroup,
+                    char[] password, char[] confirmation, Lock coordination) throws IOException {
+        lock(coordination);
+        try {
             synchronized (storage) {
                 try (var tx = storage.begin()) {
-                    tx.retainCredentials(1);
                     var ids = tx.identities();
                     root(actor, ids);
-                    var tree = tx.hierarchy();
-                    Group group = checkNewAccount(ids, tree, username, primaryGroup);
-                    int uid = IdentityCatalog.firstFree(ids.users, 1);
-                    long time = storage.now();
-                    Fcb home = storage.prepareChild(tx, tree, 2, username, Fcb.Type.DIRECTORY,
-                            070, uid, group.gid(), new byte[0], time);
-                    var user = new User(uid, group.gid(), home.id(), username, fullName, time);
-                    tx.user(user, credential);
-                    tx.identities().validate(tree);
-                    tx.commit();
-                    return user;
+                    Identity.name(username);
+                    Identity.fullName(fullName);
+                    checkNewAccount(ids, tx.hierarchy(), username, primaryGroup);
                 }
             }
+        } finally {
+            unlock(coordination);
         }
+        storage.completed(IndexedStorage.Step.CREDENTIAL_SNAPSHOT);
+        try (Credential credential = Passwords.establish(password, confirmation)) {
+            lock(coordination);
+            try {
+                synchronized (storage) {
+                    try (var tx = storage.begin()) {
+                        tx.retainCredentials(1);
+                        var ids = tx.identities();
+                        root(actor, ids);
+                        var tree = tx.hierarchy();
+                        Group group = checkNewAccount(ids, tree, username, primaryGroup);
+                        int uid = IdentityCatalog.firstFree(ids.users, 1);
+                        long time = storage.now();
+                        Fcb home = storage.prepareChild(tx, tree, 2, username, Fcb.Type.DIRECTORY,
+                                070, uid, group.gid(), new byte[0], time);
+                        var user = new User(uid, group.gid(), home.id(), username, fullName, time);
+                        tx.user(user, credential);
+                        tx.identities().validate(tree);
+                        tx.commit();
+                        return user;
+                    }
+                }
+            } finally {
+                unlock(coordination);
+            }
+        }
+    }
+
+    private static void lock(Lock coordination) {
+        if (coordination != null) coordination.lock();
+    }
+
+    private static void unlock(Lock coordination) {
+        if (coordination != null) coordination.unlock();
     }
 
     private static Group checkNewAccount(IdentityCatalog ids, DirectoryHierarchy tree, String username, String primaryGroup) {
@@ -235,34 +260,71 @@ public final class OperationalFileSystem implements AutoCloseable {
 
     public void changePassword(Actor actor, String username, char[] oldPassword,
                                char[] password, char[] confirmation) throws IOException {
+        changePassword(actor, username, oldPassword, password, confirmation, null);
+    }
+
+    /** The coordination lock, when given, is held only around storage phases, never during the KDF. */
+    void changePassword(Actor actor, String username, char[] oldPassword,
+                        char[] password, char[] confirmation, Lock coordination) throws IOException {
         Snapshot target;
         boolean own;
-        synchronized (storage) {
-            try (var tx = storage.begin()) {
-                var ids = tx.identities();
-                User acting = actor(actor, ids);
-                own = acting.name().equals(username);
-                if (!own && acting.uid() != 0) throw denied();
-                User destination = ids.user(username);
-                if (destination == null) throw denied();
-                target = snapshot(destination, tx);
-            }
-        }
-        try (target) {
-            if (own && !Passwords.verify(target.credential(), oldPassword)) throw denied();
-            try (Credential fresh = Passwords.establish(password, confirmation)) {
-                synchronized (storage) {
-                    try (var tx = storage.begin()) {
-                        tx.retainCredentials(2);
-                        var ids = tx.identities();
-                        User acting = actor(actor, ids);
-                        if ((acting.uid() != 0 && acting.uid() != target.user().uid()) || !current(target, ids, tx))
-                            throw denied();
-                        tx.user(target.user(), fresh);
-                        tx.commit();
-                    }
+        lock(coordination);
+        try {
+            synchronized (storage) {
+                try (var tx = storage.begin()) {
+                    var ids = tx.identities();
+                    User acting = actor(actor, ids);
+                    own = acting.name().equals(username);
+                    if (!own && acting.uid() != 0) throw denied();
+                    User destination = ids.user(username);
+                    if (destination == null) throw denied();
+                    target = snapshot(destination, tx);
                 }
             }
+        } finally {
+            unlock(coordination);
+        }
+        try (target) {
+            storage.completed(IndexedStorage.Step.CREDENTIAL_SNAPSHOT);
+            if (own && !Passwords.verify(target.credential(), oldPassword)) throw denied();
+            try (Credential fresh = Passwords.establish(password, confirmation)) {
+                lock(coordination);
+                try {
+                    synchronized (storage) {
+                        try (var tx = storage.begin()) {
+                            tx.retainCredentials(2);
+                            var ids = tx.identities();
+                            User acting = actor(actor, ids);
+                            boolean allowed = acting.uid() == 0 || acting.uid() == target.user().uid();
+                            if (!allowed || !current(target, ids, tx)) throw denied();
+                            tx.user(target.user(), fresh);
+                            tx.commit();
+                        }
+                    }
+                } finally {
+                    unlock(coordination);
+                }
+            }
+        }
+    }
+
+    /** Non-secret description of the authenticated caller and its current directory. */
+    public record Profile(String username, String fullName, int uid, String group,
+                          String volume, String homePath, String cwdPath) {}
+
+    public Profile profile(Actor actor, int cwd) throws IOException {
+        synchronized (storage) {
+            User user;
+            Group group;
+            try (var tx = storage.begin()) {
+                var ids = tx.identities();
+                user = actor(actor, ids);
+                group = ids.groups[user.gid()];
+            }
+            String homePath = storage.absolutePath(user.home());
+            String cwdPath = storage.absolutePath(cwd);
+            String volume = storage.volume();
+            return new Profile(user.name(), user.fullName(), user.uid(), group.name(), volume, homePath, cwdPath);
         }
     }
 

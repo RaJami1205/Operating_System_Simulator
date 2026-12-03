@@ -15,6 +15,9 @@ import javax.crypto.spec.SecretKeySpec;
 final class RuntimeWire {
     static final int HELLO=1, CHALLENGE=2, PROOF=3, OK=4, LOGIN=10, SESSION=11,
             GET_SESSION=12, SET_CWD=13, SWITCH_IDENTITY=14, EXIT=15, ERROR=255;
+    // FS-F07: caller profile and identity mutations.
+    static final int GET_PROFILE=16, PROFILE=17, USERADD=18, GROUPADD=19, PASSWD=20;
+    static final int MAX_NAME=32, MAX_FULL_NAME=128, MAX_VOLUME=64, MAX_PATH=4096, MAX_PASSWORD=512;
     static final int AUTH_FAILED=1, ACCESS_DENIED=2, INVALID_PROTOCOL=3, INVALID_REQUEST=4,
             CONNECTION_LIMIT=5, FILE_IN_USE=6, RUNTIME_UNAVAILABLE=7, RUNTIME_STOPPING=8,
             STORAGE_FAULTED=9, NOT_FOUND=10, INVALID_TYPE=11;
@@ -45,6 +48,14 @@ final class RuntimeWire {
             case SESSION -> n == 29;
             case SET_CWD -> n >= 2 && n <= 4098;
             case ERROR -> n == 3;
+            case GET_PROFILE -> n == 0;
+            // username, full name, uid, group, volume, HOME path, CWD path
+            case PROFILE -> n >= 16 && n <= 34+130+4+34+66+4098+4098;
+            // username, group, full name, password, confirmation
+            case USERADD -> n >= 10 && n <= 34+34+130+514+514;
+            case GROUPADD -> n >= 2 && n <= 34;
+            // target username, current password, new password, confirmation
+            case PASSWD -> n >= 8 && n <= 34+514+514+514;
             default -> false;
         };
         if (n < 0 || n > 8*1024*1024 || !valid) throw new Protocol();

@@ -1,4 +1,4 @@
-# Virtual File System · FS-F01
+# Virtual File System · FS-F07
 
 Con Java 25, extraiga el ZIP y abra PowerShell en la carpeta extraída.
 
@@ -9,7 +9,11 @@ java myFileSystem miDiscoDuro.fs
 java myFileSystem "discos de clase/mi disco.fs"
 ```
 
-El setup configura el classpath y añade `--enable-native-access=ALL-UNNAMED` a `JDK_JAVA_OPTIONS` para JLine FFM. Los cambios duran la sesión y se heredan en sus procesos Java. El launcher puede anunciar estas opciones por stderr. Esta versión valida los argumentos y termina en estado `unmounted`.
+El setup configura el classpath y añade `--enable-native-access=ALL-UNNAMED` a `JDK_JAVA_OPTIONS` para JLine FFM. Los cambios duran la sesión y se heredan en sus procesos Java. El launcher puede anunciar estas opciones por stderr.
+
+Sin argumentos abre la shell sin disco (`myFS [unmounted]>`), donde están `format`, `help`, `clear` y `exit`. `format` pide archivo, volumen, capacidad, bloque y contraseña de root, muestra el layout y solo crea el disco si se confirma con `S`; al terminar inicia sesión como root. Con un disco existente lo monta y pide usuario y contraseña (3 intentos); un disco inexistente es un error y nunca se formatea. Montado están además `whoami`, `pwd`, `cd`, `su`, `passwd`, `useradd` y `groupadd`; use `help [comando]` para la sintaxis. Varias terminales pueden abrir el mismo disco con sesiones independientes; al salir la última, el disco se libera.
+
+Las contraseñas solo se ocultan en una terminal real (Windows Terminal, PowerShell, CMD). En la consola de un IDE o con entrada redirigida, JLine usa una terminal básica y lo escrito puede verse; `Ctrl+C` cancela la línea y `Ctrl+D` equivale a `exit`.
 
 Desde la carpeta extraída, en CMD use `set "CLASSPATH=.;lib/*"` y `set "JDK_JAVA_OPTIONS=%JDK_JAVA_OPTIONS% --enable-native-access=ALL-UNNAMED"`. En Linux use `export CLASSPATH=".:lib/*"` y `export JDK_JAVA_OPTIONS="${JDK_JAVA_OPTIONS:+$JDK_JAVA_OPTIONS }--enable-native-access=ALL-UNNAMED"`.
 

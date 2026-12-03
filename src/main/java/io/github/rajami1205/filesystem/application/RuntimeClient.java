@@ -347,6 +347,66 @@ public final class RuntimeClient implements AutoCloseable {
         } finally { Arrays.fill(b.array(),(byte)0); }
     }
     public Context session() throws IOException { return context(request(GET_SESSION,EMPTY,SESSION)); }
+
+    public record Profile(String username, String fullName, int uid, String group,
+                          String volume, String homePath, String cwdPath) {}
+
+    public Profile profile() throws IOException {
+        var b=ByteBuffer.wrap(request(GET_PROFILE,EMPTY,PROFILE));
+        String username=text(b,MAX_NAME);
+        String fullName=text(b,MAX_FULL_NAME);
+        if(b.remaining()<4) throw new Protocol();
+        int uid=b.getInt();
+        String group=text(b,MAX_NAME);
+        String volume=text(b,MAX_VOLUME);
+        String homePath=text(b,MAX_PATH);
+        String cwdPath=text(b,MAX_PATH);
+        end(b);
+        return new Profile(username,fullName,uid,group,volume,homePath,cwdPath);
+    }
+
+    /** An empty group selects the default primary group (users). */
+    public void createUser(String username,String group,String fullName,char[] password,char[] confirmation)
+            throws IOException {
+        var b=ByteBuffer.allocate(34+34+130+514+514);
+        try {
+            putText(b,CharBuffer.wrap(username),MAX_NAME);
+            putText(b,CharBuffer.wrap(group),MAX_NAME);
+            putText(b,CharBuffer.wrap(fullName),MAX_FULL_NAME);
+            putText(b,CharBuffer.wrap(password),MAX_PASSWORD);
+            putText(b,CharBuffer.wrap(confirmation),MAX_PASSWORD);
+            mutate(USERADD,used(b));
+        } finally { Arrays.fill(b.array(),(byte)0); }
+    }
+
+    public void createGroup(String name) throws IOException {
+        var b=ByteBuffer.allocate(34);
+        putText(b,CharBuffer.wrap(name),MAX_NAME);
+        mutate(GROUPADD,used(b));
+    }
+
+    /** The current password is empty when root resets another account. */
+    public void changePassword(String username,char[] current,char[] password,char[] confirmation) throws IOException {
+        var b=ByteBuffer.allocate(34+514+514+514);
+        try {
+            putText(b,CharBuffer.wrap(username),MAX_NAME);
+            putText(b,CharBuffer.wrap(current),MAX_PASSWORD);
+            putText(b,CharBuffer.wrap(password),MAX_PASSWORD);
+            putText(b,CharBuffer.wrap(confirmation),MAX_PASSWORD);
+            mutate(PASSWD,used(b));
+        } finally { Arrays.fill(b.array(),(byte)0); }
+    }
+
+    /** A persistent mutation whose response is lost has an unknown outcome and is never replayed. */
+    private void mutate(int type,byte[] data) throws IOException {
+        try {
+            request(type,data,OK);
+        } catch(Failure e) {
+            throw e;
+        } catch(IOException lost) {
+            throw new IOException("OUTCOME_UNKNOWN",lost);
+        }
+    }
     public Context setCwd(String path) throws IOException {
         var b=ByteBuffer.allocate(4098); putText(b,CharBuffer.wrap(path),4096);
         return context(request(SET_CWD,used(b),SESSION));

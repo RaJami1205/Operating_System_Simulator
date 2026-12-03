@@ -1,12 +1,14 @@
 package io.github.rajami1205.filesystem;
 
-import io.github.rajami1205.filesystem.presentation.FileSystemApplication;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.PrintStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -21,8 +23,61 @@ class FoundationIT {
     @TempDir Path dir;
 
     @Test void extractedLauncherWorksWithOnlyDistributedFiles() throws Exception {
+        extractDistribution();
+        String unmounted = launch(0, "help\nexit\n");
+        assertTrue(unmounted.contains("myFS [unmounted]> "), unmounted);
+        assertTrue(unmounted.contains("format"), unmounted);
+        assertTrue(launch(0, "").contains("myFS [unmounted]> "), "End of input behaves as exit");
+        for (String path : List.of("miDiscoDuro.fs", "mi disco.fs")) {
+            assertTrue(launch(1, "", path).contains("no existe el disco " + path));
+            assertFalse(Files.exists(dir.resolve(path)));
+        }
+        assertTrue(launch(2, "", "a", "b").contains("Uso:"));
+    }
+
+    @Test void shellFormatsMountsAndKeepsSessionsIndependent() throws Exception {
+        extractDistribution();
+        String formatSession = launch(0, String.join("\n",
+                "format", "vol.fs", "Vol", "1", "", "rootpw", "rootpw", "S",
+                "whoami", "groupadd profes", "useradd ana --group profes", "Ana Lopez", "anapw", "anapw",
+                "su ana", "anapw", "pwd", "useradd x", "exit", ""));
+        assertTrue(formatSession.contains("root@Vol:/root# "), formatSession);
+        assertTrue(formatSession.contains("UID 0  grupo root  HOME /root"), formatSession);
+        assertTrue(formatSession.contains("Usuario creado: ana"), formatSession);
+        assertTrue(formatSession.contains("ana@Vol:/user/ana$ /user/ana"), formatSession);
+        assertTrue(formatSession.contains("useradd es solo para root"), formatSession);
+        awaitDiskReleased(dir.resolve("vol.fs"));
+
+        String cancelled = launch(0, String.join("\n", "format", "nuevo.fs", "Nuevo", "1", "", "pw", "pw", "N", "exit", ""));
+        assertTrue(cancelled.contains("no se cre"), cancelled);
+        assertFalse(Files.exists(dir.resolve("nuevo.fs")));
+
+        Path firstOutput = dir.resolve("first.txt");
+        Process first = start(firstOutput, "vol.fs");
+        try {
+            try (OutputStream firstInput = first.getOutputStream()) {
+                send(firstInput, "ana\nwrong\nana\nanapw\ncd /user\n");
+                awaitOutput(firstOutput, "ana@Vol:/user$ ");
+                String second = launch(0, "root\nrootpw\npwd\nexit\n", "vol.fs");
+                assertTrue(second.contains("root@Vol:/root# /root"), second);
+                send(firstInput, "pwd\nexit\n");
+            }
+            assertTrue(first.waitFor(30, TimeUnit.SECONDS));
+            assertEquals(0, first.exitValue());
+        } finally {
+            first.destroyForcibly();
+        }
+        String firstSession = Files.readString(firstOutput, StandardCharsets.ISO_8859_1);
+        assertTrue(firstSession.contains("autenticaci"), firstSession);
+        assertTrue(firstSession.contains("ana@Vol:/user$ /user"), firstSession);
+        awaitDiskReleased(dir.resolve("vol.fs"));
+        assertFalse(Files.exists(dir.resolve("vol.fs.runtime")));
+    }
+
+    private void extractDistribution() throws IOException {
         Set<String> allowed = new HashSet<>(Set.of("myFileSystem.class", "README.md", "setup.ps1", "LICENSE-JLine.txt",
-                "lib/jline-terminal-3.30.6.jar", "lib/jline-terminal-ffm-3.30.6.jar", "lib/jline-native-3.30.6.jar"));
+                "lib/jline-terminal-3.30.6.jar", "lib/jline-terminal-ffm-3.30.6.jar", "lib/jline-native-3.30.6.jar",
+                "lib/jline-reader-3.30.6.jar"));
         Path classes = Path.of("target/classes");
         try (var files = Files.walk(classes.resolve("io/github/rajami1205/filesystem"))) {
             files.filter(Files::isRegularFile).filter(p -> p.toString().endsWith(".class"))
@@ -40,44 +95,63 @@ class FoundationIT {
                 }
             }
         }
-        assertEquals("myFS [unmounted]", launch(0).strip());
-        for (String path : List.of("miDiscoDuro.fs", "mi disco.fs")) {
-            assertTrue(launch(0, path).contains("Ruta recibida: " + path));
-            assertFalse(Files.exists(dir.resolve(path)));
-        }
-        assertTrue(launch(2, "a", "b").contains("Uso:"));
-        // Supply the exact control characters independently of the host launcher code page.
-        String[] arguments = {"mi café\u001B\u007F\u009B.fs"};
-        var rendered = new ByteArrayOutputStream();
-        PrintStream originalOutput = System.out;
-        try (var capture = new PrintStream(rendered, true, StandardCharsets.UTF_8)) {
-            System.setOut(capture);
-            FileSystemApplication.main(arguments);
-        } finally {
-            System.setOut(originalOutput);
-        }
-        assertEquals(List.of("myFS [unmounted]", "Ruta recibida: mi café???.fs"),
-                rendered.toString(StandardCharsets.UTF_8).lines().toList());
-        assertEquals("mi café\u001B\u007F\u009B.fs", arguments[0]);
     }
 
-    private String launch(int expectedExit, String... args) throws Exception {
+    /** Starts the extracted launcher with only the distributed classpath; stdout and stderr go to one file. */
+    private Process start(Path output, String... args) throws IOException {
         var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "myFileSystem"));
+                "--enable-native-access=ALL-UNNAMED", "myFileSystem"));
         command.addAll(List.of(args));
-        var builder = new ProcessBuilder(command).directory(dir.toFile());
+        var builder = new ProcessBuilder(command).directory(dir.toFile()).redirectErrorStream(true);
         builder.environment().put("CLASSPATH", "." + File.pathSeparator + "lib/*");
-        Path output = dir.resolve("output.txt");
-        Path errors = dir.resolve("errors.txt");
-        Process process = builder.redirectError(errors.toFile()).redirectOutput(output.toFile()).start();
+        return builder.redirectOutput(output.toFile()).start();
+    }
+
+    /** Runs the launcher with a scripted stdin, closed at the end, and returns its combined output. */
+    private String launch(int expectedExit, String input, String... args) throws Exception {
+        Path output = dir.resolve("launch.txt");
+        Process process = start(output, args);
         try {
-            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
-            String diagnostic = Files.readString(errors);
-            assertEquals(expectedExit, process.exitValue(), diagnostic);
-            return expectedExit == 0 ? Files.readString(output) : diagnostic;
+            try (OutputStream stdin = process.getOutputStream()) {
+                send(stdin, input);
+            }
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS));
+            String text = Files.readString(output, StandardCharsets.ISO_8859_1);
+            assertEquals(expectedExit, process.exitValue(), text);
+            return text;
         } finally {
             process.destroyForcibly();
         }
+    }
+
+    private static void send(OutputStream stdin, String text) throws IOException {
+        stdin.write(text.getBytes(StandardCharsets.UTF_8));
+        stdin.flush();
+    }
+
+    private static void awaitOutput(Path output, String expected) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (System.nanoTime() < deadline) {
+            if (Files.readString(output, StandardCharsets.ISO_8859_1).contains(expected)) return;
+            Thread.sleep(50);
+        }
+        fail("Missing output: " + expected + "\n" + Files.readString(output, StandardCharsets.ISO_8859_1));
+    }
+
+    /** The owner JVM releases the whole-file lock after the last session; a free lock proves its shutdown. */
+    private static void awaitDiskReleased(Path disk) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (System.nanoTime() < deadline) {
+            try (var channel = FileChannel.open(disk, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                FileLock lock = channel.tryLock();
+                if (lock != null) {
+                    lock.release();
+                    return;
+                }
+            }
+            Thread.sleep(50);
+        }
+        fail("Disk still owned: " + disk);
     }
 
     @Test void compiledPackagesRemainIndependent() {

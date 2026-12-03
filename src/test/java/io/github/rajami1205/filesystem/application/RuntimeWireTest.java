@@ -39,6 +39,26 @@ class RuntimeWireTest {
         assertThrows(IOException.class,()->chars(ByteBuffer.wrap(hex.parseHex("0001ff")),512));
         assertThrows(Protocol.class,()->end(ByteBuffer.allocate(1)));
     }
+    @Test void commandFramesGoldenBytesAndBounds() throws Exception {
+        byte[] golden=hex.parseHex("4f53495000010013000000000000000900000008"+"000670726f666573");
+        var out=new ByteArrayOutputStream();
+        var payload=ByteBuffer.allocate(34);
+        putText(payload,CharBuffer.wrap("profes"),MAX_NAME);
+        send(out,GROUPADD,9,used(payload));
+        assertArrayEquals(golden,out.toByteArray());
+        assertEquals(16,GET_PROFILE); assertEquals(17,PROFILE); assertEquals(18,USERADD); assertEquals(20,PASSWD);
+        size(GET_PROFILE,0);
+        assertThrows(Protocol.class,()->size(GET_PROFILE,1));
+        size(PROFILE,8464);
+        assertThrows(Protocol.class,()->size(PROFILE,8465));
+        size(USERADD,1226);
+        assertThrows(Protocol.class,()->size(USERADD,1227));
+        assertThrows(Protocol.class,()->size(USERADD,9));
+        assertThrows(Protocol.class,()->size(GROUPADD,35));
+        size(PASSWD,1576);
+        assertThrows(Protocol.class,()->size(PASSWD,1577));
+        assertThrows(Protocol.class,()->size(21,0));
+    }
     @Test void independentProofsAndBindings() {
         byte[] secret=new byte[32],cn=new byte[32],sn=new byte[32];
         for(int i=0;i<32;i++) secret[i]=(byte)i;

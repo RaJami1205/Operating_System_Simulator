@@ -225,6 +225,11 @@ public final class IndexedStorage implements AutoCloseable {
 
     synchronized String absolutePath(int slot) throws IOException { return hierarchy().path(slot); }
 
+    synchronized String volume() throws IOException {
+        ready();
+        return disk.volume();
+    }
+
     synchronized void initializeRoot() throws IOException {
         ready();
         var tx = new Transaction();

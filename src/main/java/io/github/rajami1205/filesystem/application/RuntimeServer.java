@@ -155,8 +155,73 @@ final class RuntimeServer implements AutoCloseable {
     }
     private static boolean permitted(State state,int t) {
         if(t==EXIT) return true;
-        return state==State.UNAUTHENTICATED ? t==LOGIN :
-                state==State.COMMAND && (t==GET_SESSION || t==SET_CWD || t==SWITCH_IDENTITY);
+        if(state==State.UNAUTHENTICATED) return t==LOGIN;
+        if(state!=State.COMMAND) return false;
+        return t==GET_SESSION || t==SET_CWD || t==SWITCH_IDENTITY
+                || t==GET_PROFILE || t==USERADD || t==GROUPADD || t==PASSWD;
+    }
+    private static boolean mutation(int type) {
+        return type==USERADD || type==GROUPADD || type==PASSWD;
+    }
+    private static int replyType(int requestType) {
+        if(requestType==EXIT || mutation(requestType)) return OK;
+        if(requestType==GET_PROFILE) return PROFILE;
+        return SESSION;
+    }
+    /** Validates the session under the Runtime lock and returns its Actor; the KDF then runs unlocked. */
+    private OperationalFileSystem.Actor actorFor(Session s,int type) throws IOException {
+        return coordinate(s,()->{
+            if(!permitted(s.state,type)) throw new Protocol();
+            return s.actor;
+        });
+    }
+    private byte[] createUser(Session s,ByteBuffer b) throws IOException {
+        String username=text(b,MAX_NAME);
+        String group=text(b,MAX_NAME);
+        String fullName=text(b,MAX_FULL_NAME);
+        char[] password=chars(b,MAX_PASSWORD);
+        char[] confirmation=null;
+        try {
+            confirmation=chars(b,MAX_PASSWORD);
+            end(b);
+            var actor=actorFor(s,USERADD);
+            String primaryGroup=group.isEmpty() ? null : group;
+            fs.createUser(actor,username,fullName,primaryGroup,password,confirmation,lock);
+            return EMPTY;
+        } finally {
+            Arrays.fill(password,'\0');
+            if(confirmation!=null) Arrays.fill(confirmation,'\0');
+        }
+    }
+    private byte[] changePassword(Session s,ByteBuffer b) throws IOException {
+        String target=text(b,MAX_NAME);
+        char[] current=chars(b,MAX_PASSWORD);
+        char[] password=null;
+        char[] confirmation=null;
+        try {
+            password=chars(b,MAX_PASSWORD);
+            confirmation=chars(b,MAX_PASSWORD);
+            end(b);
+            var actor=actorFor(s,PASSWD);
+            fs.changePassword(actor,target,current,password,confirmation,lock);
+            return EMPTY;
+        } finally {
+            Arrays.fill(current,'\0');
+            if(password!=null) Arrays.fill(password,'\0');
+            if(confirmation!=null) Arrays.fill(confirmation,'\0');
+        }
+    }
+    private byte[] profile(Session s) throws IOException {
+        var profile=fs.profile(s.actor,s.cwd);
+        var b=ByteBuffer.allocate(34+130+4+34+66+4098+4098);
+        putText(b,CharBuffer.wrap(profile.username()),MAX_NAME);
+        putText(b,CharBuffer.wrap(profile.fullName()),MAX_FULL_NAME);
+        b.putInt(profile.uid());
+        putText(b,CharBuffer.wrap(profile.group()),MAX_NAME);
+        putText(b,CharBuffer.wrap(profile.volume()),MAX_VOLUME);
+        putText(b,CharBuffer.wrap(profile.homePath()),MAX_PATH);
+        putText(b,CharBuffer.wrap(profile.cwdPath()),MAX_PATH);
+        return used(b);
     }
     byte[] execute(Session s,int type,ByteBuffer b) throws IOException {
         if(type==LOGIN || type==SWITCH_IDENTITY) {
@@ -180,11 +245,19 @@ final class RuntimeServer implements AutoCloseable {
             } catch(SecurityException e) { throw new RuntimeClient.Failure(AUTH_FAILED,0); }
             finally { Arrays.fill(password,'\0'); }
         }
+        if(type==USERADD) return createUser(s,b);
+        if(type==PASSWD) return changePassword(s,b);
         return coordinate(s,()->{
             if(!permitted(s.state,type)) throw new Protocol();
             if(type==SET_CWD) {
                 String path=text(b,4096); end(b); s.cwd=fs.directory(s.actor,s.cwd,path);
+            } else if(type==GROUPADD) {
+                String name=text(b,MAX_NAME);
+                end(b);
+                fs.createGroup(s.actor,name);
+                return EMPTY;
             } else end(b);
+            if(type==GET_PROFILE) return profile(s);
             return type==EXIT ? EMPTY : s.snapshot();
         });
     }
@@ -223,12 +296,26 @@ final class RuntimeServer implements AutoCloseable {
         }
     }
     boolean respond(Session s, Frame f, OutputStream out) throws IOException {
-        int reply=f.type()==EXIT ? OK : SESSION;
+        int reply=replyType(f.type());
         byte[] result;
         try { result=execute(s,f.type(),f.payload()); }
         catch(RuntimeClient.Failure e) {
             if (e.code == STORAGE_FAULTED) return false; // check() already closed every transport.
             reply=ERROR; result=e.payload();
+        }
+        catch(Protocol e) { throw e; }
+        catch(IOException e) {
+            if(!mutation(f.type())) throw e;
+            // A failed commit either rolled back (outcome 1) or faulted the storage (outcome 2).
+            boolean faulted=fs.faulted();
+            reply=ERROR;
+            result=faulted ? RuntimeClient.error(STORAGE_FAULTED,2) : RuntimeClient.error(RUNTIME_UNAVAILABLE,1);
+            if(faulted) {
+                send(out,reply,f.id(),result);
+                lock.lock();
+                try { stop(true); } finally { lock.unlock(); }
+                return false;
+            }
         }
         catch(SecurityException e) { reply=ERROR; result=RuntimeClient.error(ACCESS_DENIED,0); }
         catch(DirectoryHierarchy.MissingEntry e) { reply=ERROR; result=RuntimeClient.error(NOT_FOUND,0); }

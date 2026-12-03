@@ -57,6 +57,79 @@ class RuntimeServerTest {
         }
         assertArrayEquals(before,Files.readAllBytes(path()));
     }
+    ByteBuffer texts(String... values) throws IOException {
+        var b=ByteBuffer.allocate(2048);
+        for(String value:values) putText(b,CharBuffer.wrap(value),512);
+        return b.flip();
+    }
+    @Test void profileAndIdentityCommandsAreAuthorizedByTheServer() throws Exception {
+        try(var ignored=create()) {}
+        String password=new String(pass);
+        try(var fs=OperationalFileSystem.mount(path()); var server=new RuntimeServer(fs,UUID.randomUUID())) {
+            server.publish();
+            var root=session(server,"root");
+            try {
+                var profile=ByteBuffer.wrap(server.execute(root,GET_PROFILE,ByteBuffer.allocate(0)));
+                assertEquals("root",text(profile,MAX_NAME));
+                assertEquals("root",text(profile,MAX_FULL_NAME));
+                assertEquals(0,profile.getInt());
+                assertEquals("root",text(profile,MAX_NAME));
+                assertEquals("volume",text(profile,MAX_VOLUME));
+                assertEquals("/root",text(profile,MAX_PATH));
+                assertEquals("/root",text(profile,MAX_PATH));
+                end(profile);
+
+                assertEquals(0,server.execute(root,GROUPADD,texts("profes")).length);
+                assertThrows(IllegalArgumentException.class,()->server.execute(root,GROUPADD,texts("profes")));
+                server.execute(root,USERADD,texts("alice","profes","Alice A",password,password));
+                assertThrows(IllegalArgumentException.class,
+                        ()->server.execute(root,USERADD,texts("bob","nogroup","Bob",password,password)));
+
+                var alice=session(server,"alice");
+                try {
+                    var aliceProfile=ByteBuffer.wrap(server.execute(alice,GET_PROFILE,ByteBuffer.allocate(0)));
+                    assertEquals("alice",text(aliceProfile,MAX_NAME));
+                    assertEquals("Alice A",text(aliceProfile,MAX_FULL_NAME));
+                    assertEquals(1,aliceProfile.getInt());
+                    assertEquals("profes",text(aliceProfile,MAX_NAME));
+                    text(aliceProfile,MAX_VOLUME);
+                    assertEquals("/user/alice",text(aliceProfile,MAX_PATH));
+                    assertThrows(SecurityException.class,
+                            ()->server.execute(alice,USERADD,texts("carol","","Carol",password,password)));
+                    assertThrows(SecurityException.class,()->server.execute(alice,GROUPADD,texts("hackers")));
+                    assertThrows(SecurityException.class,()->server.execute(alice,PASSWD,texts("root","","x","x")));
+                    assertThrows(SecurityException.class,()->server.execute(alice,PASSWD,texts("alice","wrong","n1","n1")));
+                    server.execute(alice,PASSWD,texts("alice",password,"n1","n1"));
+                } finally { server.disconnect(alice); }
+                server.execute(root,PASSWD,texts("alice","","n2","n2"));
+                assertNotNull(fs.authenticate("alice","n2".toCharArray()));
+            } finally { server.disconnect(root); }
+        }
+    }
+    @Test void useraddDerivesCredentialsWithoutHoldingTheRuntimeLock() throws Exception {
+        try(var ignored=create()) {}
+        var armed=new AtomicBoolean(); var paused=new CountDownLatch(1); var resume=new CountDownLatch(1);
+        String password=new String(pass);
+        try(var fs=OperationalFileSystem.mount(path(),step->{
+            if(step==IndexedStorage.Step.CREDENTIAL_SNAPSHOT && armed.compareAndSet(true,false)) {
+                paused.countDown();
+                try { if(!resume.await(8,TimeUnit.SECONDS)) throw new IOException("Test deadline"); }
+                catch(InterruptedException e) { throw new IOException(e); }
+            }
+        });var server=new RuntimeServer(fs,UUID.randomUUID());var pool=Executors.newVirtualThreadPerTaskExecutor()) {
+            server.publish();
+            var creator=session(server,"root"); var other=session(server,"root");
+            try {
+                armed.set(true);
+                var creation=pool.submit(()->server.execute(creator,USERADD,texts("dave","","Dave",password,password)));
+                assertTrue(paused.await(5,TimeUnit.SECONDS));
+                assertEquals(29,pool.submit(()->server.execute(other,GET_SESSION,ByteBuffer.allocate(0))).get(3,TimeUnit.SECONDS).length);
+                resume.countDown();
+                creation.get(10,TimeUnit.SECONDS);
+                assertNotNull(fs.authenticate("dave",pass));
+            } finally { resume.countDown(); server.disconnect(creator); server.disconnect(other); }
+        }
+    }
     @Test void pendingAdmissionsConsumeCapacity() throws Exception {
         try(var fs=create(); var server=new RuntimeServer(fs,UUID.randomUUID())) {
             server.publish(); var pending=new ArrayList<RuntimeServer.Session>();

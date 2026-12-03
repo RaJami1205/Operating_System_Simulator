@@ -135,6 +135,11 @@ public final class VirtualDisk implements AutoCloseable {
         return header.formatted();
     }
 
+    public String volume() throws IOException {
+        var header = DiskHeaderCodec.validate(geometry, readBlock(0), readBlock(1));
+        return header.volume();
+    }
+
     /** Prepare only a private staged image; the format authority controls validation and persistence. */
     public static void prepareSuperblockPublication(byte[] candidate) {
         DiskHeaderCodec.preparePublication(candidate);

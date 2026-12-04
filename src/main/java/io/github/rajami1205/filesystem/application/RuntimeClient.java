@@ -407,6 +407,99 @@ public final class RuntimeClient implements AutoCloseable {
             throw new IOException("OUTCOME_UNKNOWN",lost);
         }
     }
+    // ---- FS-F08 resource operations ----------------------------------------------------
+
+    public void makeDirectories(List<String> paths) throws IOException {
+        if(paths.isEmpty() || paths.size()>0xFFFF) throw new IllegalArgumentException("mkdir needs 1 to 65535 paths");
+        int frameLimit=8*1024*1024;
+        var b=ByteBuffer.allocate((int)Math.min(2L+paths.size()*(2L+MAX_PATH),frameLimit));
+        b.putShort((short)paths.size());
+        try {
+            for(String path:paths) {
+                putText(b,CharBuffer.wrap(path),MAX_PATH);
+            }
+        } catch(BufferOverflowException tooLarge) {
+            throw new IllegalArgumentException("mkdir paths exceed the 8 MiB request limit");
+        }
+        mutate(MKDIR,used(b));
+    }
+
+    public void touch(String path) throws IOException {
+        mutate(TOUCH,pathPayload(path));
+    }
+
+    /** type uses the D02 codes: 1 FILE, 2 DIRECTORY, 3 SYMBOLIC_LINK. */
+    public record Listed(int depth,boolean denied,int type,int mode,String owner,String group,
+                         long size,long modified,String name) {}
+
+    public List<Listed> list(String path,boolean recursive) throws IOException {
+        var b=ByteBuffer.wrap(request(LIST,flaggedPath(recursive,path),LISTING));
+        if(b.remaining()<4) throw new Protocol();
+        int count=b.getInt();
+        if(count<0) throw new Protocol();
+        var items=new ArrayList<Listed>();
+        for(int i=0;i<count;i++) {
+            if(b.remaining()<6) throw new Protocol();
+            int depth=Short.toUnsignedInt(b.getShort());
+            int flags=Byte.toUnsignedInt(b.get());
+            int type=Byte.toUnsignedInt(b.get());
+            int mode=Short.toUnsignedInt(b.getShort());
+            if(flags>1 || type<1 || type>3 || mode>63) throw new Protocol();
+            String owner=text(b,MAX_NAME);
+            String group=text(b,MAX_NAME);
+            if(b.remaining()<16) throw new Protocol();
+            long size=b.getLong();
+            long modified=b.getLong();
+            String name=text(b,MAX_PATH);
+            items.add(new Listed(depth,flags==1,type,mode,owner,group,size,modified,name));
+        }
+        end(b);
+        return items;
+    }
+
+    public void remove(String pathOrPattern,boolean recursive) throws IOException {
+        mutate(REMOVE,flaggedPath(recursive,pathOrPattern));
+    }
+
+    public void move(String source,String destination) throws IOException {
+        var b=ByteBuffer.allocate(2*(2+MAX_PATH));
+        putText(b,CharBuffer.wrap(source),MAX_PATH);
+        putText(b,CharBuffer.wrap(destination),MAX_PATH);
+        mutate(MOVE,used(b));
+    }
+
+    public record Search(List<String> paths,int skipped,boolean truncated) {}
+
+    public Search whereis(String name,String path) throws IOException {
+        var request=ByteBuffer.allocate(2+MAX_ENTRY_NAME+2+MAX_PATH);
+        putText(request,CharBuffer.wrap(name),MAX_ENTRY_NAME);
+        putText(request,CharBuffer.wrap(path),MAX_PATH);
+        var b=ByteBuffer.wrap(request(WHEREIS,used(request),MATCHES));
+        int truncated=Byte.toUnsignedInt(b.get());
+        int skipped=b.getInt();
+        int count=b.getInt();
+        if(truncated>1 || skipped<0 || count<0) throw new Protocol();
+        var paths=new ArrayList<String>();
+        for(int i=0;i<count;i++) {
+            paths.add(text(b,MAX_PATH));
+        }
+        end(b);
+        return new Search(paths,skipped,truncated==1);
+    }
+
+    private static byte[] pathPayload(String path) throws IOException {
+        var b=ByteBuffer.allocate(2+MAX_PATH);
+        putText(b,CharBuffer.wrap(path),MAX_PATH);
+        return used(b);
+    }
+
+    private static byte[] flaggedPath(boolean recursive,String path) throws IOException {
+        var b=ByteBuffer.allocate(1+2+MAX_PATH);
+        b.put((byte)(recursive ? 1 : 0));
+        putText(b,CharBuffer.wrap(path),MAX_PATH);
+        return used(b);
+    }
+
     public Context setCwd(String path) throws IOException {
         var b=ByteBuffer.allocate(4098); putText(b,CharBuffer.wrap(path),4096);
         return context(request(SET_CWD,used(b),SESSION));
@@ -427,7 +520,7 @@ public final class RuntimeClient implements AutoCloseable {
             try(var f=read(socket.getInputStream(),0,last,t->t==response || t==ERROR)) {
                 if(f.type()==ERROR) {
                     var b=f.payload(); int code=Short.toUnsignedInt(b.getShort()), outcome=Byte.toUnsignedInt(b.get());
-                    if(code<1 || code>11 || outcome>2) throw new Protocol();
+                    if(code<1 || code>MAX_ERROR_CODE || outcome>2) throw new Protocol();
                     throw new Failure(code,outcome);
                 }
                 return f.data().clone();

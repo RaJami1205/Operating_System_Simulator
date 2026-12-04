@@ -2,6 +2,9 @@ package io.github.rajami1205.filesystem.presentation;
 
 import io.github.rajami1205.filesystem.application.RuntimeClient;
 import java.io.IOException;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
@@ -22,7 +25,8 @@ final class Shell {
     interface Handler { void run(CommandLine.Arguments arguments) throws IOException; }
 
     record Command(String name, String syntax, String description, Availability availability,
-                   int minimumArguments, int maximumArguments, Set<String> valueOptions, Handler handler) {}
+                   int minimumArguments, int maximumArguments, Set<String> valueOptions,
+                   Set<String> flagOptions, Handler handler) {}
 
     private static final int HISTORY_SIZE = 100;
     private static final int LOGIN_ATTEMPTS = 3;
@@ -50,27 +54,39 @@ final class Shell {
                 .build();
         this.commands = List.of(
                 new Command("format", "format", "Crea y formatea un disco virtual nuevo",
-                        Availability.UNMOUNTED, 0, 0, Set.of(), this::format),
+                        Availability.UNMOUNTED, 0, 0, Set.of(), Set.of(), this::format),
                 new Command("help", "help [command]", "Muestra los comandos o la ayuda de uno",
-                        Availability.ALWAYS, 0, 1, Set.of(), this::help),
+                        Availability.ALWAYS, 0, 1, Set.of(), Set.of(), this::help),
                 new Command("clear", "clear", "Limpia la pantalla",
-                        Availability.ALWAYS, 0, 0, Set.of(), this::clear),
+                        Availability.ALWAYS, 0, 0, Set.of(), Set.of(), this::clear),
                 new Command("exit", "exit", "Cierra la sesión y sale",
-                        Availability.ALWAYS, 0, 0, Set.of(), this::exit),
+                        Availability.ALWAYS, 0, 0, Set.of(), Set.of(), this::exit),
                 new Command("whoami", "whoami", "Muestra el usuario actual",
-                        Availability.MOUNTED, 0, 0, Set.of(), this::whoami),
+                        Availability.MOUNTED, 0, 0, Set.of(), Set.of(), this::whoami),
                 new Command("pwd", "pwd", "Muestra el directorio actual",
-                        Availability.MOUNTED, 0, 0, Set.of(), this::pwd),
+                        Availability.MOUNTED, 0, 0, Set.of(), Set.of(), this::pwd),
                 new Command("cd", "cd path", "Cambia el directorio actual",
-                        Availability.MOUNTED, 1, 1, Set.of(), this::cd),
+                        Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::cd),
                 new Command("su", "su [username]", "Cambia de usuario (root por defecto)",
-                        Availability.MOUNTED, 0, 1, Set.of(), this::su),
+                        Availability.MOUNTED, 0, 1, Set.of(), Set.of(), this::su),
                 new Command("passwd", "passwd [username]", "Cambia una contraseña",
-                        Availability.MOUNTED, 0, 1, Set.of(), this::passwd),
+                        Availability.MOUNTED, 0, 1, Set.of(), Set.of(), this::passwd),
                 new Command("useradd", "useradd username [--group groupname]", "Crea un usuario (solo root)",
-                        Availability.MOUNTED, 1, 1, Set.of("--group"), this::useradd),
+                        Availability.MOUNTED, 1, 1, Set.of("--group"), Set.of(), this::useradd),
                 new Command("groupadd", "groupadd groupname", "Crea un grupo (solo root)",
-                        Availability.MOUNTED, 1, 1, Set.of(), this::groupadd));
+                        Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::groupadd),
+                new Command("mkdir", "mkdir path [path ...]", "Crea directorios (todos o ninguno)",
+                        Availability.MOUNTED, 1, Integer.MAX_VALUE, Set.of(), Set.of(), this::mkdir),
+                new Command("touch", "touch path", "Crea un archivo vacío",
+                        Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::touch),
+                new Command("ls", "ls [-R] [path]", "Lista un directorio (-R recursivo)",
+                        Availability.MOUNTED, 0, 1, Set.of(), Set.of("-R"), this::ls),
+                new Command("rm", "rm [-R] path_or_pattern", "Elimina archivos o directorios (* y ?)",
+                        Availability.MOUNTED, 1, 1, Set.of(), Set.of("-R"), this::rm),
+                new Command("mv", "mv source destination", "Mueve o renombra sin sobrescribir",
+                        Availability.MOUNTED, 2, 2, Set.of(), Set.of(), this::mv),
+                new Command("whereis", "whereis filename [search_path]", "Busca un nombre exacto",
+                        Availability.MOUNTED, 1, 2, Set.of(), Set.of(), this::whereis));
     }
 
     // ---- Session start -------------------------------------------------------------------
@@ -131,7 +147,7 @@ final class Shell {
                 return;
             }
             List<String> rest = tokens.subList(1, tokens.size());
-            CommandLine.Arguments arguments = CommandLine.arguments(rest, command.valueOptions());
+            CommandLine.Arguments arguments = CommandLine.arguments(rest, command.valueOptions(), command.flagOptions());
             int count = arguments.positional().size();
             if (count < command.minimumArguments() || count > command.maximumArguments()) {
                 printError("uso: " + command.syntax());
@@ -319,6 +335,100 @@ final class Shell {
         printSuccess("Grupo creado: " + sanitize(name));
     }
 
+    private void mkdir(CommandLine.Arguments arguments) throws IOException {
+        client.makeDirectories(arguments.positional());
+        printSuccess("Directorios creados: " + arguments.positional().size());
+    }
+
+    private void touch(CommandLine.Arguments arguments) throws IOException {
+        String path = arguments.positional().getFirst();
+        client.touch(path);
+        printSuccess("Archivo creado: " + sanitize(path));
+    }
+
+    private static final DateTimeFormatter LISTING_TIME =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault());
+    private static final String LISTING_ROW = "%-5s %-9s %-12s %-12s %10s  %-16s  %s";
+
+    private void ls(CommandLine.Arguments arguments) throws IOException {
+        boolean recursive = arguments.flags().contains("-R");
+        String path = arguments.positional().isEmpty() ? "." : arguments.positional().getFirst();
+        List<RuntimeClient.Listed> items = client.list(path, recursive);
+        if (items.isEmpty()) {
+            printStyled("(directorio vacío)", AttributedStyle.BRIGHT);
+            return;
+        }
+        printStyled(String.format(LISTING_ROW, "TIPO", "PERMISOS", "DUEÑO", "GRUPO", "TAMAÑO", "MODIFICADO", "NOMBRE"),
+                AttributedStyle.CYAN);
+        for (RuntimeClient.Listed item : items) {
+            String name = "  ".repeat(item.depth()) + sanitize(item.name()) + (item.type() == 2 ? "/" : "");
+            if (item.denied()) {
+                name += "  [sin acceso: contenido omitido]";
+            }
+            String time = LISTING_TIME.format(Instant.ofEpochMilli(item.modified()));
+            String row = String.format(LISTING_ROW, typeLabel(item.type()), modeText(item.mode()),
+                    sanitize(item.owner()), sanitize(item.group()), item.size(), time, name);
+            if (item.denied()) {
+                printStyled(row, AttributedStyle.YELLOW);
+            } else if (item.type() == 2) {
+                printStyled(row, AttributedStyle.BLUE);
+            } else if (item.type() == 3) {
+                printStyled(row, AttributedStyle.MAGENTA);
+            } else {
+                print(row);
+            }
+        }
+    }
+
+    private static String typeLabel(int type) {
+        return switch (type) {
+            case 1 -> "file";
+            case 2 -> "dir";
+            default -> "link";
+        };
+    }
+
+    /** Owner and group digits as rwx text plus the octal value, for example "rwxr-x 75". */
+    static String modeText(int mode) {
+        return permissionText(mode >> 3) + permissionText(mode & 7) + " " + (mode >> 3) + (mode & 7);
+    }
+
+    private static String permissionText(int bits) {
+        return ((bits & 4) != 0 ? "r" : "-") + ((bits & 2) != 0 ? "w" : "-") + ((bits & 1) != 0 ? "x" : "-");
+    }
+
+    private void rm(CommandLine.Arguments arguments) throws IOException {
+        String target = arguments.positional().getFirst();
+        client.remove(target, arguments.flags().contains("-R"));
+        printSuccess("Eliminado: " + sanitize(target));
+    }
+
+    private void mv(CommandLine.Arguments arguments) throws IOException {
+        String source = arguments.positional().get(0);
+        String destination = arguments.positional().get(1);
+        client.move(source, destination);
+        printSuccess("Movido: " + sanitize(source) + " -> " + sanitize(destination));
+    }
+
+    private void whereis(CommandLine.Arguments arguments) throws IOException {
+        String name = arguments.positional().getFirst();
+        String path = arguments.positional().size() == 2 ? arguments.positional().get(1) : ".";
+        RuntimeClient.Search search = client.whereis(name, path);
+        if (search.paths().isEmpty()) {
+            print("Sin coincidencias para " + sanitize(name));
+        }
+        for (String match : search.paths()) {
+            print(sanitize(match));
+        }
+        if (search.skipped() > 0) {
+            printStyled("Aviso: se omitieron " + search.skipped() + " directorios sin permiso de lectura y recorrido",
+                    AttributedStyle.YELLOW);
+        }
+        if (search.truncated()) {
+            printStyled("Aviso: resultado truncado al límite de 8 MiB de la respuesta", AttributedStyle.YELLOW);
+        }
+    }
+
     // ---- Input and output ----------------------------------------------------------------
 
     String ask(String question) {
@@ -369,14 +479,19 @@ final class Shell {
             case 1 -> "autenticación fallida";
             case 2 -> "acceso denegado";
             case 3 -> "error de protocolo";
-            case 4 -> "solicitud inválida (revise nombres, grupo, contraseña o capacidad)";
+            case 4 -> "solicitud inválida (revise nombres, rutas, grupo o contraseña)";
             case 5 -> "se alcanzó el límite de conexiones";
-            case 6 -> "el recurso está en uso";
+            case 6 -> "el recurso está abierto por una sesión";
             case 7 -> "operación no completada";
             case 8 -> "el runtime se está deteniendo";
             case 9 -> "el almacenamiento está en estado FAULTED";
             case 10 -> "no existe";
-            case 11 -> "tipo inválido (no es un directorio)";
+            case 11 -> "tipo de recurso inválido para esta operación";
+            case 12 -> "ya existe un recurso con ese nombre";
+            case 13 -> "el directorio no está vacío (use -R)";
+            case 14 -> "recurso protegido del sistema o HOME registrado";
+            case 15 -> "el directorio es el directorio actual de una sesión";
+            case 16 -> "espacio, tabla o límite de transacción (32 MiB) insuficiente";
             default -> "error " + failure.code;
         };
         String outcome = switch (failure.outcome) {

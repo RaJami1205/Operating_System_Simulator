@@ -294,4 +294,101 @@ class RuntimeServerTest {
             }
         }
     }
+
+    // ---- FS-F08 resource operations ------------------------------------------------------
+
+    static byte[] flagged(int flags,String path) throws IOException {
+        var b=ByteBuffer.allocate(4099);
+        b.put((byte)flags);
+        putText(b,CharBuffer.wrap(path),MAX_PATH);
+        return used(b);
+    }
+    static byte[] paths(String... values) throws IOException {
+        var b=ByteBuffer.allocate(2+values.length*4098);
+        b.putShort((short)values.length);
+        for(String value:values) putText(b,CharBuffer.wrap(value),MAX_PATH);
+        return used(b);
+    }
+    static byte[] bytes(ByteBuffer b) { return Arrays.copyOfRange(b.array(),0,b.limit()); }
+
+    /** Runs one request through the real response path and returns its reply frame. */
+    static Frame reply(RuntimeServer server,RuntimeServer.Session s,int type,byte[] payload) throws IOException {
+        var out=new ByteArrayOutputStream();
+        server.respond(s,new Frame(type,1,payload),out);
+        return read(new ByteArrayInputStream(out.toByteArray()),0,1,t->true);
+    }
+    static int errorCode(RuntimeServer server,RuntimeServer.Session s,int type,byte[] payload) throws IOException {
+        try(var f=reply(server,s,type,payload)) {
+            if(f.type()!=ERROR) return 0;
+            var b=f.payload();
+            int code=Short.toUnsignedInt(b.getShort());
+            assertEquals(0,b.get()); // every F08 rejection happens before any write
+            return code;
+        }
+    }
+
+    @Test void resourceOperationsMapRejectionsAndRespectOtherSessions() throws Exception {
+        try(var fs=create()) {
+            var root=fs.authenticate("root",pass);
+            fs.makeDirectories(root,0,List.of("/shared","/shared/sub"));
+            fs.create(root,0,"/shared/file",Fcb.Type.FILE);
+        }
+        try(var fs=OperationalFileSystem.mount(path()); var server=new RuntimeServer(fs,UUID.randomUUID())) {
+            server.publish();
+            var a=session(server,"root");
+            var b=session(server,"root");
+            try {
+                assertEquals(0,errorCode(server,a,SET_CWD,bytes(texts("/"))));
+                assertEquals(0,errorCode(server,b,SET_CWD,bytes(texts("/shared/sub"))));
+                var handle=server.acquire(a,"/shared/file",false);
+                assertEquals(FILE_IN_USE,errorCode(server,a,REMOVE,flagged(0,"/shared/file")));
+                assertEquals(FILE_IN_USE,errorCode(server,a,REMOVE,flagged(1,"/shared")));
+                server.release(a,handle.id());
+                assertEquals(CWD_IN_USE,errorCode(server,a,REMOVE,flagged(1,"/shared")));
+                assertEquals(CWD_IN_USE,errorCode(server,a,REMOVE,flagged(0,"/shared/sub")));
+                assertEquals(NOT_EMPTY,errorCode(server,a,REMOVE,flagged(0,"/shared")));
+                assertEquals(PROTECTED,errorCode(server,a,REMOVE,flagged(1,"/user")));
+                assertEquals(NOT_FOUND,errorCode(server,a,REMOVE,flagged(0,"/missing")));
+                assertEquals(NOT_FOUND,errorCode(server,a,REMOVE,flagged(0,"/*.none")));
+                assertEquals(ALREADY_EXISTS,errorCode(server,a,MKDIR,paths("/new","/shared")));
+                assertEquals(ALREADY_EXISTS,errorCode(server,a,TOUCH,bytes(texts("/shared/file"))));
+                assertEquals(INVALID_REQUEST,errorCode(server,a,MOVE,bytes(texts("/shared","/shared/sub/x"))));
+                assertEquals(NOT_FOUND,errorCode(server,a,LIST,flagged(0,"/new")));
+
+                // Moving keeps another session's CWD on the same FCB under its new path.
+                assertEquals(0,errorCode(server,a,MOVE,bytes(texts("/shared/sub","/moved"))));
+                var profile=ByteBuffer.wrap(server.execute(b,GET_PROFILE,ByteBuffer.allocate(0)));
+                for(int i=0;i<2;i++) text(profile,MAX_FULL_NAME);
+                profile.getInt();
+                text(profile,MAX_NAME); text(profile,MAX_VOLUME); text(profile,MAX_PATH);
+                assertEquals("/moved",text(profile,MAX_PATH));
+
+                assertEquals(0,errorCode(server,a,MKDIR,paths("/x","/x/y")));
+                try(var listing=reply(server,a,LIST,flagged(1,"/x"))) {
+                    assertEquals(LISTING,listing.type());
+                    assertEquals(1,listing.payload().getInt());
+                }
+                try(var matches=reply(server,a,WHEREIS,bytes(texts("y","/")))) {
+                    assertEquals(MATCHES,matches.type());
+                    var m=matches.payload();
+                    assertEquals(0,m.get());
+                    assertEquals(0,m.getInt());
+                    assertEquals(1,m.getInt());
+                    assertEquals("/x/y",text(m,MAX_PATH));
+                    end(m);
+                }
+                assertEquals(0,errorCode(server,a,REMOVE,flagged(1,"/x")));
+                assertThrows(Protocol.class,()->server.execute(a,LIST,ByteBuffer.wrap(flagged(2,"/"))));
+            } finally { server.disconnect(a); server.disconnect(b); }
+        }
+    }
+
+    @Test void listingRecordGoldenBytes() throws Exception {
+        var fcb=new Fcb(Fcb.Type.FILE,060,5,1,1,3,-1,0,0,7);
+        var item=new OperationalFileSystem.Listed(1,"a",fcb,"u","users",false);
+        byte[] expected=HexFormat.of().parseHex(
+                "00000001"+"0001"+"00"+"01"+"0030"+"000175"+"00057573657273"
+                +"0000000000000000"+"0000000000000007"+"000161");
+        assertArrayEquals(expected,RuntimeServer.encodeListing(List.of(item)));
+    }
 }

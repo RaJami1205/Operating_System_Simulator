@@ -276,16 +276,39 @@ public final class IndexedStorage implements AutoCloseable {
 
     synchronized void removeChild(int parentId, String name) throws IOException {
         DirectoryHierarchy tree = hierarchy();
-        Fcb parent = tree.active(parentId);
         DirectoryEntry entry = tree.lookup(parentId, name);
-        Fcb child = tree.active(entry.child());
-        tree.remove(parentId, entry);
         var tx = new Transaction();
-        prepareDelete(child, tx);
-        prepareDirectory(parent, tree.entries(parentId), clock.millis(), tx);
-        tree.records[parentId] = tx.view.active(parentId);
+        prepareRemove(tx, tree, parentId, entry, clock.millis());
         tree.validateCandidate();
         tx.commit();
+    }
+
+    /**
+     * Stages the removal of one entry and its resource. A directory must already be empty in the
+     * candidate tree, so recursive callers remove in postorder inside the same transaction.
+     */
+    void prepareRemove(Transaction tx, DirectoryHierarchy tree, int parentId, DirectoryEntry entry, long time)
+            throws IOException {
+        tree.remove(parentId, entry);
+        prepareDelete(tx.view.active(entry.child()), tx);
+        prepareDirectory(tx.view.active(parentId), tree.entries(parentId), time, tx);
+        tree.records[parentId] = tx.view.active(parentId);
+    }
+
+    /** Stages a rename or move: both directory contents and the moved FCB's parent field change. */
+    void prepareMove(Transaction tx, DirectoryHierarchy tree, int oldParent, DirectoryEntry entry,
+                     int newParent, String name, long time) throws IOException {
+        Fcb old = tx.view.active(entry.child());
+        Fcb moved = new Fcb(old.type(), old.mode(), old.id(), old.owner(), old.group(), newParent,
+                old.firstIndex(), old.size(), old.created(), old.modified());
+        tree.move(oldParent, entry, moved, name);
+        tx.record(moved.id(), moved);
+        prepareDirectory(tx.view.active(oldParent), tree.entries(oldParent), time, tx);
+        tree.records[oldParent] = tx.view.active(oldParent);
+        if (newParent != oldParent) {
+            prepareDirectory(tx.view.active(newParent), tree.entries(newParent), time, tx);
+            tree.records[newParent] = tx.view.active(newParent);
+        }
     }
 
     private long contentBlocks(int bytes) {
@@ -314,7 +337,7 @@ public final class IndexedStorage implements AutoCloseable {
         private void checkStagingBudget(long blocks) {
             long extra = Math.addExact(retainedBytes, credentialBytes);
             long cost = Math.addExact(Math.multiplyExact(2L * g.blockSize(), blocks), extra);
-            if (cost > 32L * 1024 * 1024) throw new IllegalArgumentException("Transaction exceeds 32 MiB");
+            if (cost > 32L * 1024 * 1024) throw new CapacityExceeded("Transaction exceeds 32 MiB");
         }
 
         DirectoryHierarchy hierarchy() throws IOException {

@@ -63,7 +63,7 @@ public final class AllocationBitmap {
             if (selected.size() == count)
                 return new Reservation(new AllocationBitmap(geometry, candidate), List.copyOf(selected));
         }
-        throw new IllegalArgumentException("Insufficient free blocks");
+        throw new CapacityExceeded("Insufficient free blocks");
     }
 
     public AllocationBitmap release(List<Integer> ids) {

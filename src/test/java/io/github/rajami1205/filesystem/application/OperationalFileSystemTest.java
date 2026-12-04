@@ -360,4 +360,134 @@ class OperationalFileSystemTest {
         assertThrows(IllegalStateException.class, () -> fs.list(u,0,"/"));
         assertArrayEquals(before,Files.readAllBytes(path()));
     }
+
+    // ---- FS-F08 resource operations ------------------------------------------------------
+
+    static List<String> names(List<OperationalFileSystem.Listed> items) {
+        return items.stream().map(item -> "  ".repeat(item.depth()) + item.name() + (item.denied() ? " !" : "")).toList();
+    }
+
+    static int id(OperationalFileSystem fs, OperationalFileSystem.Actor actor, String path) throws IOException {
+        return fs.listing(actor, 0, path, false).getFirst().fcb().id();
+    }
+
+    @Test void resourceOperationsAreAuthorizedAtomicAndPersistent() throws Exception {
+        var none = OperationalFileSystem.InUse.NONE;
+        int home;
+        try (var fs = format()) {
+            var root = fs.authenticate("root", pass);
+            home = fs.createUser(root, "alice", "Alice", null, pass, pass).home();
+            fs.createUser(root, "bob", "Bob", null, pass, pass);
+            var alice = fs.authenticate("alice", pass);
+            var bob = fs.authenticate("bob", pass);
+
+            // mkdir is all-or-nothing and later paths may use directories created earlier in the call.
+            fs.makeDirectories(alice, home, List.of("docs", "docs/old", "src"));
+            assertThrows(DirectoryHierarchy.AlreadyExists.class, () -> fs.makeDirectories(alice, home, List.of("new", "docs")));
+            assertThrows(DirectoryHierarchy.AlreadyExists.class, () -> fs.makeDirectories(alice, home, List.of("x", "x")));
+            assertThrows(DirectoryHierarchy.MissingEntry.class, () -> fs.makeDirectories(alice, home, List.of("y", "missing/z")));
+            assertThrows(DirectoryHierarchy.MissingEntry.class, () -> fs.listing(alice, home, "new", false));
+            assertThrows(DirectoryHierarchy.MissingEntry.class, () -> fs.listing(alice, home, "y", false));
+            assertThrows(SecurityException.class, () -> fs.makeDirectories(bob, 0, List.of("/user/alice/intruder")));
+            var docs = fs.listing(alice, home, ".", false).getFirst().fcb();
+            assertEquals(070, docs.mode());
+            assertEquals(1, docs.owner());
+
+            // touch never overwrites; listing puts directories first, then names.
+            fs.create(alice, home, "docs/b.txt", Fcb.Type.FILE);
+            fs.create(alice, home, "docs/a.txt", Fcb.Type.FILE);
+            assertThrows(DirectoryHierarchy.AlreadyExists.class, () -> fs.create(alice, home, "docs/a.txt", Fcb.Type.FILE));
+            assertEquals(List.of("old", "a.txt", "b.txt"), names(fs.listing(alice, home, "docs", false)));
+            assertEquals(List.of("docs", "  old", "  a.txt", "  b.txt", "src"), names(fs.listing(alice, home, ".", true)));
+            assertEquals(List.of("docs/a.txt"), names(fs.listing(alice, home, "docs/a.txt", false)));
+            assertThrows(SecurityException.class, () -> fs.listing(bob, 0, "/user/alice", false));
+            assertEquals(List.of("alice !", "bob"), names(fs.listing(bob, 0, "/user", true)));
+
+            // whereis: exact name, sorted, inaccessible subtrees only counted.
+            fs.create(alice, home, "src/a.txt", Fcb.Type.FILE);
+            var found = fs.whereis(alice, home, "a.txt", ".");
+            assertEquals(List.of("/user/alice/docs/a.txt", "/user/alice/src/a.txt"), found.paths());
+            assertEquals(0, found.skipped());
+            var hidden = fs.whereis(bob, 0, "a.txt", "/");
+            assertEquals(List.of(), hidden.paths());
+            assertEquals(2, hidden.skipped()); // /root and /user/alice
+            assertThrows(IllegalArgumentException.class, () -> fs.whereis(alice, home, "a/b", "."));
+
+            // mv renames or moves into an existing directory, never overwrites, never into itself.
+            int moved = id(fs, alice, "/user/alice/docs/b.txt");
+            fs.move(alice, home, "docs/b.txt", "src");
+            fs.move(alice, home, "src/b.txt", "src/c.txt");
+            assertEquals(moved, id(fs, alice, "/user/alice/src/c.txt"));
+            assertThrows(DirectoryHierarchy.AlreadyExists.class, () -> fs.move(alice, home, "src/c.txt", "src/a.txt"));
+            assertThrows(IllegalArgumentException.class, () -> fs.move(alice, home, "docs", "docs/old/inner"));
+            assertThrows(IllegalArgumentException.class, () -> fs.move(alice, home, "docs", "docs"));
+            assertThrows(DirectoryHierarchy.MissingEntry.class, () -> fs.move(alice, home, "docs", "missing/x"));
+            assertThrows(OperationalFileSystem.ProtectedResource.class, () -> fs.move(root, 0, "/user/alice", "/user/other"));
+            assertThrows(OperationalFileSystem.ProtectedResource.class, () -> fs.move(root, 0, "/root", "/r"));
+            assertThrows(SecurityException.class, () -> fs.move(bob, 0, "/user/alice/src", "/user/bob/src"));
+
+            // rm checks protection, open handles, CWDs and emptiness before changing anything.
+            int old = fs.listing(alice, home, "docs", false).getFirst().fcb().id();
+            int open = id(fs, alice, "/user/alice/docs/a.txt");
+            assertThrows(DirectoryHierarchy.NotEmpty.class, () -> fs.remove(alice, home, "docs", false, none));
+            assertThrows(OperationalFileSystem.ProtectedResource.class, () -> fs.remove(root, 0, "/user/alice", true, none));
+            assertThrows(OperationalFileSystem.ProtectedResource.class, () -> fs.remove(root, 0, "/user", true, none));
+            assertThrows(OperationalFileSystem.DirectoryInUse.class,
+                    () -> fs.remove(alice, home, "docs", true, new OperationalFileSystem.InUse(Set.of(), Set.of(old))));
+            assertThrows(OperationalFileSystem.ResourceOpen.class,
+                    () -> fs.remove(alice, home, "docs", true, new OperationalFileSystem.InUse(Set.of(open), Set.of())));
+            assertThrows(SecurityException.class, () -> fs.remove(bob, 0, "/user/alice/src/a.txt", false, none));
+            assertThrows(DirectoryHierarchy.MissingEntry.class, () -> fs.remove(alice, home, "src/*.md", false, none));
+            assertEquals(List.of("docs", "  old", "  a.txt", "src", "  a.txt", "  c.txt"), names(fs.listing(alice, home, ".", true)));
+
+            fs.remove(alice, home, "src/?.txt", false, none);
+            assertEquals(List.of(), fs.listing(alice, home, "src", false));
+            fs.remove(alice, home, "docs", true, none);
+        }
+        try (var fs = OperationalFileSystem.mount(path())) {
+            var alice = fs.authenticate("alice", pass);
+            assertEquals(List.of("src"), names(fs.listing(alice, home, ".", true)));
+        }
+    }
+
+    @Test void globMatchesWholeNamesCaseSensitively() {
+        var glob = OperationalFileSystem.globPattern("a*.T?t");
+        assertTrue(glob.matcher("a.Txt").matches());
+        assertTrue(glob.matcher("abc.T😀t").matches());
+        assertFalse(glob.matcher("a.txt").matches());
+        assertFalse(glob.matcher("xa.Txt").matches());
+        assertTrue(OperationalFileSystem.globPattern("[x](y)+").matcher("[x](y)+").matches());
+    }
+
+    @Test void failedRemovalAndMoveRestoreEveryByte() throws Exception {
+        try (var fs = format()) {
+            var root = fs.authenticate("root", pass);
+            fs.makeDirectories(root, 0, List.of("/a", "/a/b", "/a/b/c"));
+            fs.create(root, 0, "/a/b/f", Fcb.Type.FILE);
+            fs.write(root, 0, "/a/b/f", new byte[2000]);
+        }
+        byte[] before = Files.readAllBytes(path());
+        var failing = new AtomicBoolean(true);
+        try (var fs = OperationalFileSystem.mount(path(), step -> {
+            if (step == FLUSH && failing.get()) throw new IOException("flush");
+        })) {
+            var root = fs.authenticate("root", pass);
+            assertThrows(IOException.class, () -> fs.remove(root, 0, "/a", true, OperationalFileSystem.InUse.NONE));
+            assertThrows(IOException.class, () -> fs.move(root, 0, "/a/b", "/moved"));
+            assertThrows(IOException.class, () -> fs.makeDirectories(root, 0, List.of("/n1", "/n2")));
+            failing.set(false);
+            assertEquals(List.of("b", "  c", "  f"), names(fs.listing(root, 0, "/a", true)));
+        }
+        assertArrayEquals(before, Files.readAllBytes(path()));
+        try (var fs = OperationalFileSystem.mount(path())) {
+            var root = fs.authenticate("root", pass);
+            fs.move(root, 0, "/a/b", "/moved");
+            fs.remove(root, 0, "/moved", true, OperationalFileSystem.InUse.NONE);
+            assertEquals(List.of("a", "root", "user"), names(fs.listing(root, 0, "/", false)));
+        }
+        // Remount runs the full physical and hierarchy validation: no orphan blocks or FCBs remain.
+        try (var fs = OperationalFileSystem.mount(path())) {
+            assertEquals(List.of(), fs.listing(fs.authenticate("root", pass), 0, "/a", false));
+        }
+    }
 }

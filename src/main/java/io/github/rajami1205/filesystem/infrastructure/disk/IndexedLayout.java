@@ -51,7 +51,7 @@ public final class IndexedLayout {
 
     public int freeSlot() throws IOException {
         int slot = scan((id, record) -> id > 0 && record == null);
-        if (slot < 0) throw new IllegalArgumentException("FCB table full");
+        if (slot < 0) throw new CapacityExceeded("FCB table full");
         return slot;
     }
 

@@ -2,6 +2,7 @@ package io.github.rajami1205.filesystem.presentation;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -13,7 +14,7 @@ import java.util.Set;
 final class CommandLine {
     private CommandLine() {}
 
-    record Arguments(List<String> positional, Map<String, String> options) {}
+    record Arguments(List<String> positional, Map<String, String> options, Set<String> flags) {}
 
     static List<String> tokenize(String line) {
         var tokens = new ArrayList<String>();
@@ -52,12 +53,13 @@ final class CommandLine {
     }
 
     /**
-     * Separates options that take a value from positional arguments. Any other token starting
-     * with '-' is rejected, unless it follows "--", which ends the options.
+     * Separates options that take a value and flags without one from positional arguments. Any
+     * other token starting with '-' is rejected, unless it follows "--", which ends the options.
      */
-    static Arguments arguments(List<String> tokens, Set<String> valueOptions) {
+    static Arguments arguments(List<String> tokens, Set<String> valueOptions, Set<String> flagOptions) {
         var positional = new ArrayList<String>();
         var options = new HashMap<String, String>();
+        var flags = new HashSet<String>();
         boolean optionsEnded = false;
         for (int index = 0; index < tokens.size(); index++) {
             String token = tokens.get(index);
@@ -66,6 +68,10 @@ final class CommandLine {
                 positional.add(token);
             } else if (token.equals("--")) {
                 optionsEnded = true;
+            } else if (flagOptions.contains(token)) {
+                if (!flags.add(token)) {
+                    throw new IllegalArgumentException("opción repetida: " + token);
+                }
             } else if (!valueOptions.contains(token)) {
                 throw new IllegalArgumentException("opción desconocida: " + token);
             } else if (options.containsKey(token)) {
@@ -77,6 +83,6 @@ final class CommandLine {
                 options.put(token, tokens.get(index));
             }
         }
-        return new Arguments(positional, options);
+        return new Arguments(positional, options, flags);
     }
 }

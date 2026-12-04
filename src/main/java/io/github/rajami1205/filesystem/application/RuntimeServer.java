@@ -1,5 +1,7 @@
 package io.github.rajami1205.filesystem.application;
 
+import io.github.rajami1205.filesystem.model.disk.CapacityExceeded;
+import io.github.rajami1205.filesystem.model.disk.Fcb;
 import java.io.*;
 import java.net.*;
 import java.nio.*;
@@ -158,14 +160,21 @@ final class RuntimeServer implements AutoCloseable {
         if(state==State.UNAUTHENTICATED) return t==LOGIN;
         if(state!=State.COMMAND) return false;
         return t==GET_SESSION || t==SET_CWD || t==SWITCH_IDENTITY
-                || t==GET_PROFILE || t==USERADD || t==GROUPADD || t==PASSWD;
+                || t==GET_PROFILE || t==USERADD || t==GROUPADD || t==PASSWD
+                || resourceOperation(t);
+    }
+    private static boolean resourceOperation(int type) {
+        return type==MKDIR || type==TOUCH || type==LIST || type==REMOVE || type==MOVE || type==WHEREIS;
     }
     private static boolean mutation(int type) {
-        return type==USERADD || type==GROUPADD || type==PASSWD;
+        return type==USERADD || type==GROUPADD || type==PASSWD
+                || type==MKDIR || type==TOUCH || type==REMOVE || type==MOVE;
     }
     private static int replyType(int requestType) {
         if(requestType==EXIT || mutation(requestType)) return OK;
         if(requestType==GET_PROFILE) return PROFILE;
+        if(requestType==LIST) return LISTING;
+        if(requestType==WHEREIS) return MATCHES;
         return SESSION;
     }
     /** Validates the session under the Runtime lock and returns its Actor; the KDF then runs unlocked. */
@@ -256,10 +265,122 @@ final class RuntimeServer implements AutoCloseable {
                 end(b);
                 fs.createGroup(s.actor,name);
                 return EMPTY;
+            } else if(resourceOperation(type)) {
+                return runResourceOperation(s,type,b);
             } else end(b);
             if(type==GET_PROFILE) return profile(s);
             return type==EXIT ? EMPTY : s.snapshot();
         });
+    }
+    /** Runs under the Runtime lock, so the OFT and CWD snapshot match what the storage sees. */
+    private byte[] runResourceOperation(Session s,int type,ByteBuffer b) throws IOException {
+        switch(type) {
+            case MKDIR -> {
+                if(b.remaining()<2) throw new Protocol();
+                int count=Short.toUnsignedInt(b.getShort());
+                if(count==0) throw new Protocol();
+                var paths=new ArrayList<String>(count);
+                for(int i=0;i<count;i++) {
+                    paths.add(text(b,MAX_PATH));
+                }
+                end(b);
+                fs.makeDirectories(s.actor,s.cwd,paths);
+                return EMPTY;
+            }
+            case TOUCH -> {
+                String path=text(b,MAX_PATH);
+                end(b);
+                fs.create(s.actor,s.cwd,path,Fcb.Type.FILE);
+                return EMPTY;
+            }
+            case LIST -> {
+                boolean recursive=recursiveFlag(b);
+                String path=text(b,MAX_PATH);
+                end(b);
+                return encodeListing(fs.listing(s.actor,s.cwd,path,recursive));
+            }
+            case REMOVE -> {
+                boolean recursive=recursiveFlag(b);
+                String path=text(b,MAX_PATH);
+                end(b);
+                fs.remove(s.actor,s.cwd,path,recursive,inUse());
+                return EMPTY;
+            }
+            case MOVE -> {
+                String source=text(b,MAX_PATH);
+                String destination=text(b,MAX_PATH);
+                end(b);
+                fs.move(s.actor,s.cwd,source,destination);
+                return EMPTY;
+            }
+            case WHEREIS -> {
+                String name=text(b,MAX_ENTRY_NAME);
+                String path=text(b,MAX_PATH);
+                end(b);
+                return encodeMatches(fs.whereis(s.actor,s.cwd,name,path));
+            }
+            default -> throw new Protocol();
+        }
+    }
+    private static boolean recursiveFlag(ByteBuffer b) throws Protocol {
+        if(!b.hasRemaining()) throw new Protocol();
+        int flags=Byte.toUnsignedInt(b.get());
+        if(flags>1) throw new Protocol();
+        return flags==1;
+    }
+    /** Open handles and the CWD of every session, including the caller's own. */
+    private OperationalFileSystem.InUse inUse() {
+        var openFiles=new HashSet<Integer>();
+        for(var handle:handles.values()) {
+            openFiles.add(handle.fcb());
+        }
+        var workingDirectories=new HashSet<Integer>();
+        for(var session:sessions) {
+            if(session.cwd>=0) workingDirectories.add(session.cwd);
+        }
+        return new OperationalFileSystem.InUse(openFiles,workingDirectories);
+    }
+    // depth u16, flags u8 (bit 0 denied), D02 type u8, mode u16, owner, group, size i64, mtime i64, name
+    private static final int LISTED_FIXED=2+1+1+2+2+2+8+8+2;
+    static byte[] encodeListing(List<OperationalFileSystem.Listed> items) throws IOException {
+        int capacity=4+items.size()*(LISTED_FIXED+MAX_NAME*2+MAX_ENTRY_NAME)+MAX_PATH;
+        var b=ByteBuffer.allocate(capacity);
+        b.putInt(items.size());
+        for(var item:items) {
+            b.putShort((short)item.depth());
+            b.put((byte)(item.denied() ? 1 : 0));
+            b.put((byte)(item.fcb().type().ordinal()+1));
+            b.putShort((short)item.fcb().mode());
+            putText(b,CharBuffer.wrap(item.owner()),MAX_NAME);
+            putText(b,CharBuffer.wrap(item.group()),MAX_NAME);
+            b.putLong(item.fcb().size());
+            b.putLong(item.fcb().modified());
+            putText(b,CharBuffer.wrap(item.name()),MAX_PATH);
+        }
+        return used(b);
+    }
+    static byte[] encodeMatches(OperationalFileSystem.Search search) {
+        int limit=8*1024*1024;
+        int size=9;
+        boolean truncated=false;
+        var encoded=new ArrayList<byte[]>();
+        for(String path:search.paths()) {
+            byte[] raw=path.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            if(size+2+raw.length>limit) {
+                truncated=true;
+                break;
+            }
+            encoded.add(raw);
+            size+=2+raw.length;
+        }
+        var b=ByteBuffer.allocate(size);
+        b.put((byte)(truncated ? 1 : 0));
+        b.putInt(search.skipped());
+        b.putInt(encoded.size());
+        for(byte[] raw:encoded) {
+            b.putShort((short)raw.length).put(raw);
+        }
+        return b.array();
     }
     @FunctionalInterface
     interface Operation<T> { T run() throws IOException; }
@@ -319,6 +440,12 @@ final class RuntimeServer implements AutoCloseable {
         }
         catch(SecurityException e) { reply=ERROR; result=RuntimeClient.error(ACCESS_DENIED,0); }
         catch(DirectoryHierarchy.MissingEntry e) { reply=ERROR; result=RuntimeClient.error(NOT_FOUND,0); }
+        catch(DirectoryHierarchy.AlreadyExists e) { reply=ERROR; result=RuntimeClient.error(ALREADY_EXISTS,0); }
+        catch(DirectoryHierarchy.NotEmpty e) { reply=ERROR; result=RuntimeClient.error(NOT_EMPTY,0); }
+        catch(OperationalFileSystem.ProtectedResource e) { reply=ERROR; result=RuntimeClient.error(PROTECTED,0); }
+        catch(OperationalFileSystem.ResourceOpen e) { reply=ERROR; result=RuntimeClient.error(FILE_IN_USE,0); }
+        catch(OperationalFileSystem.DirectoryInUse e) { reply=ERROR; result=RuntimeClient.error(CWD_IN_USE,0); }
+        catch(CapacityExceeded e) { reply=ERROR; result=RuntimeClient.error(NO_SPACE,0); }
         catch(DirectoryHierarchy.InvalidType | UnsupportedOperationException e) { reply=ERROR; result=RuntimeClient.error(INVALID_TYPE,0); }
         catch(IllegalArgumentException e) { reply=ERROR; result=RuntimeClient.error(INVALID_REQUEST,0); }
         send(out,reply,f.id(),result);

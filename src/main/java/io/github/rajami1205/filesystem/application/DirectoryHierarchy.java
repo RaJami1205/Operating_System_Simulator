@@ -88,7 +88,7 @@ final class DirectoryHierarchy {
         List<DirectoryEntry> siblings = entries(child.parent());
         childLength(DirectoryEntry.utf8Length(path(child.parent()), 4096), entry.name());
         if (siblings.stream().anyMatch(e -> e.name().equals(entry.name())))
-            throw new IllegalArgumentException("Duplicate directory name");
+            throw new AlreadyExists();
         siblings.add(entry);
         records[child.id()] = child;
         if (child.type() == Fcb.Type.DIRECTORY) directories.put(child.id(), new ArrayList<>());
@@ -106,14 +106,37 @@ final class DirectoryHierarchy {
     static final class InvalidType extends IllegalArgumentException {
         InvalidType() { super("Invalid resource type"); }
     }
+    static final class AlreadyExists extends IllegalArgumentException {
+        AlreadyExists() { super("Duplicate directory name"); }
+    }
+    static final class NotEmpty extends IllegalArgumentException {
+        NotEmpty() { super("Nonempty directory"); }
+    }
 
     void remove(int parent, DirectoryEntry entry) {
         Fcb child = active(entry.child());
         if (child.type() == Fcb.Type.DIRECTORY && !entries(child.id()).isEmpty())
-            throw new IllegalArgumentException("Nonempty directory");
+            throw new NotEmpty();
         entries(parent).remove(entry);
         records[child.id()] = null;
         directories.remove(child.id());
+    }
+
+    /** Relinks an existing resource under moved.parent() with a new name; its FCB and content stay. */
+    void move(int oldParent, DirectoryEntry entry, Fcb moved, String name) {
+        DirectoryEntry.validateName(name);
+        Fcb ancestor = active(moved.parent());
+        while (true) {
+            if (ancestor.id() == moved.id())
+                throw new IllegalArgumentException("Cannot move a directory into itself or a descendant");
+            if (ancestor.id() == 0) break;
+            ancestor = active(ancestor.parent());
+        }
+        List<DirectoryEntry> siblings = entries(moved.parent());
+        if (siblings.stream().anyMatch(e -> e.name().equals(name))) throw new AlreadyExists();
+        entries(oldParent).remove(entry);
+        siblings.add(new DirectoryEntry(moved.id(), name));
+        records[moved.id()] = moved;
     }
 
     String path(int id) {

@@ -24,18 +24,29 @@ class CommandLineTest {
 
     @Test void onlyKnownOptionsAreAcceptedUntilDoubleDash() {
         var groupOption = Set.of("--group");
-        var parsed = CommandLine.arguments(List.of("ana", "--group", "profes"), groupOption);
+        var parsed = CommandLine.arguments(List.of("ana", "--group", "profes"), groupOption, Set.of());
         assertEquals(List.of("ana"), parsed.positional());
         assertEquals(Map.of("--group", "profes"), parsed.options());
 
-        var literal = CommandLine.arguments(List.of("--", "-raro", "--group"), groupOption);
+        var literal = CommandLine.arguments(List.of("--", "-raro", "--group"), groupOption, Set.of());
         assertEquals(List.of("-raro", "--group"), literal.positional());
-        assertEquals(List.of("-"), CommandLine.arguments(List.of("-"), Set.of()).positional());
+        assertEquals(List.of("-"), CommandLine.arguments(List.of("-"), Set.of(), Set.of()).positional());
 
-        assertThrows(IllegalArgumentException.class, () -> CommandLine.arguments(List.of("-R", "x"), groupOption));
-        assertThrows(IllegalArgumentException.class, () -> CommandLine.arguments(List.of("ana", "--group"), groupOption));
+        assertThrows(IllegalArgumentException.class, () -> CommandLine.arguments(List.of("-R", "x"), groupOption, Set.of()));
+        assertThrows(IllegalArgumentException.class, () -> CommandLine.arguments(List.of("ana", "--group"), groupOption, Set.of()));
         assertThrows(IllegalArgumentException.class,
-                () -> CommandLine.arguments(List.of("--group", "a", "--group", "b"), groupOption));
+                () -> CommandLine.arguments(List.of("--group", "a", "--group", "b"), groupOption, Set.of()));
+    }
+
+    @Test void flagsTakeNoValueAndCannotRepeat() {
+        var recursive = Set.of("-R");
+        var parsed = CommandLine.arguments(List.of("-R", "docs"), Set.of(), recursive);
+        assertEquals(Set.of("-R"), parsed.flags());
+        assertEquals(List.of("docs"), parsed.positional());
+        assertEquals(Set.of(), CommandLine.arguments(List.of("docs"), Set.of(), recursive).flags());
+        assertEquals(List.of("-R"), CommandLine.arguments(List.of("--", "-R"), Set.of(), recursive).positional());
+        assertThrows(IllegalArgumentException.class, () -> CommandLine.arguments(List.of("-R", "-R", "x"), Set.of(), recursive));
+        assertThrows(IllegalArgumentException.class, () -> CommandLine.arguments(List.of("-r", "x"), Set.of(), recursive));
     }
 
     @Test void controlCharactersAreSanitizedForDisplay() {

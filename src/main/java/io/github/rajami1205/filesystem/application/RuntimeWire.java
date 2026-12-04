@@ -17,10 +17,16 @@ final class RuntimeWire {
             GET_SESSION=12, SET_CWD=13, SWITCH_IDENTITY=14, EXIT=15, ERROR=255;
     // FS-F07: caller profile and identity mutations.
     static final int GET_PROFILE=16, PROFILE=17, USERADD=18, GROUPADD=19, PASSWD=20;
+    // FS-F08: resource operations. Flags bit 0 = recursive (-R).
+    static final int MKDIR=21, TOUCH=22, LIST=23, LISTING=24, REMOVE=25, MOVE=26, WHEREIS=27, MATCHES=28;
     static final int MAX_NAME=32, MAX_FULL_NAME=128, MAX_VOLUME=64, MAX_PATH=4096, MAX_PASSWORD=512;
     static final int AUTH_FAILED=1, ACCESS_DENIED=2, INVALID_PROTOCOL=3, INVALID_REQUEST=4,
             CONNECTION_LIMIT=5, FILE_IN_USE=6, RUNTIME_UNAVAILABLE=7, RUNTIME_STOPPING=8,
             STORAGE_FAULTED=9, NOT_FOUND=10, INVALID_TYPE=11;
+    // FS-F08: distinguishable pre-write rejections.
+    static final int ALREADY_EXISTS=12, NOT_EMPTY=13, PROTECTED=14, CWD_IN_USE=15, NO_SPACE=16;
+    static final int MAX_ERROR_CODE=NO_SPACE;
+    static final int MAX_ENTRY_NAME=255;
     static final SecureRandom RANDOM = new SecureRandom();
     static final byte[] EMPTY = {};
     static final class Protocol extends IOException {
@@ -56,6 +62,19 @@ final class RuntimeWire {
             case GROUPADD -> n >= 2 && n <= 34;
             // target username, current password, new password, confirmation
             case PASSWD -> n >= 8 && n <= 34+514+514+514;
+            // u16 count, then that many paths; the 8 MiB frame limit bounds the count
+            case MKDIR -> n >= 4;
+            case TOUCH -> n >= 2 && n <= 4098;
+            // u8 flags, path
+            case LIST, REMOVE -> n >= 3 && n <= 4099;
+            // u32 count, then records (see RuntimeServer.encodeListing)
+            case LISTING -> n >= 4;
+            // source, destination
+            case MOVE -> n >= 4 && n <= 4098+4098;
+            // name, search path
+            case WHEREIS -> n >= 4 && n <= 257+4098;
+            // u8 truncated, u32 skipped, u32 count, then absolute paths
+            case MATCHES -> n >= 9;
             default -> false;
         };
         if (n < 0 || n > 8*1024*1024 || !valid) throw new Protocol();

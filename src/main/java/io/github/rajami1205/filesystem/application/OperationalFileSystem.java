@@ -9,9 +9,9 @@ import io.github.rajami1205.filesystem.model.identity.Identity.User;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Clock;
-import java.util.List;
-import java.util.Objects;
+import java.util.*;
 import java.util.concurrent.locks.Lock;
+import java.util.regex.Pattern;
 import io.github.rajami1205.filesystem.infrastructure.disk.VirtualDisk;
 import static io.github.rajami1205.filesystem.application.DirectoryHierarchy.Mode.*;
 
@@ -255,7 +255,7 @@ public final class OperationalFileSystem implements AutoCloseable {
         IdentityCatalog.firstFree(ids.users, 1);
         for (int slot = 1; slot < tree.records.length; slot++)
             if (tree.records[slot] == null) return group;
-        throw new IllegalArgumentException("FCB table full");
+        throw new CapacityExceeded("FCB table full");
     }
 
     public void changePassword(Actor actor, String username, char[] oldPassword,
@@ -386,6 +386,300 @@ public final class OperationalFileSystem implements AutoCloseable {
                 tx.commit();
                 return child;
             }
+        }
+    }
+
+    // ---- FS-F08 resource operations -----------------------------------------------------
+
+    /** Rejected because the resource is a permanent system directory or a registered HOME. */
+    public static final class ProtectedResource extends IllegalArgumentException {
+        ProtectedResource() { super("Protected resource"); }
+    }
+
+    /** Rejected because a session holds an open handle on the resource. */
+    public static final class ResourceOpen extends IllegalArgumentException {
+        ResourceOpen() { super("Resource is open"); }
+    }
+
+    /** Rejected because the resource is the current directory of a session. */
+    public static final class DirectoryInUse extends IllegalArgumentException {
+        DirectoryInUse() { super("Directory is a current working directory"); }
+    }
+
+    /** Volatile Runtime state that deletion must respect: FCBs with open handles and session CWDs. */
+    public record InUse(Set<Integer> openFiles, Set<Integer> workingDirectories) {
+        public static final InUse NONE = new InUse(Set.of(), Set.of());
+    }
+
+    /** One listed resource. depth 0 is a direct child of the listed directory. */
+    public record Listed(int depth, String name, Fcb fcb, String owner, String group, boolean denied) {}
+
+    /** Absolute paths of exact-name matches, plus how many subtrees were skipped for lack of access. */
+    public record Search(List<String> paths, int skipped) {}
+
+    private record Caller(User user, IdentityCatalog identities) {}
+
+    private Caller caller(Actor actor) throws IOException {
+        try (var tx = storage.begin()) {
+            var ids = tx.identities();
+            return new Caller(actor(actor, ids), ids);
+        }
+    }
+
+    private static boolean permits(User user, Fcb resource, int mask) {
+        try {
+            user.require(resource, mask);
+            return true;
+        } catch (SecurityException denied) {
+            return false;
+        }
+    }
+
+    /** Creates every directory or none. Later paths may use directories created earlier in the same call. */
+    public void makeDirectories(Actor actor, int cwd, List<String> paths) throws IOException {
+        if (paths.isEmpty()) throw new IllegalArgumentException("No paths");
+        synchronized (storage) {
+            User user = activeActor(actor);
+            var tree = storage.hierarchy();
+            try (var tx = storage.begin()) {
+                long time = storage.now();
+                for (String path : paths) {
+                    var parent = tree.resolveAuthorized(cwd, path, RESOLVE_PARENT, user);
+                    user.require(parent.resource(), 3);
+                    storage.prepareChild(tx, tree, parent.resource().id(), parent.finalName(), Fcb.Type.DIRECTORY,
+                            070, user.uid(), user.gid(), new byte[0], time);
+                }
+                tx.commit();
+            }
+        }
+    }
+
+    /**
+     * Lists a directory (r+x) in order directories, files, links, then name. Recursive listing is
+     * a preorder walk that descends only into directories with r+x and marks the others as denied.
+     * A non-directory path lists only itself, named as given.
+     */
+    public List<Listed> listing(Actor actor, int cwd, String path, boolean recursive) throws IOException {
+        synchronized (storage) {
+            Caller caller = caller(actor);
+            User user = caller.user();
+            var tree = storage.hierarchy();
+            Fcb target = tree.resolveAuthorized(cwd, path, FOLLOW_FINAL_LINK, user).resource();
+            var result = new ArrayList<Listed>();
+            if (target.type() != Fcb.Type.DIRECTORY) {
+                result.add(listed(caller, 0, path, target, false));
+                return result;
+            }
+            user.require(target, 5);
+            var pending = new ArrayDeque<Listed>();
+            pushChildren(pending, caller, tree, target.id(), 0);
+            while (!pending.isEmpty()) {
+                Listed item = pending.pop();
+                boolean directory = item.fcb().type() == Fcb.Type.DIRECTORY;
+                boolean descend = recursive && directory && permits(user, item.fcb(), 5);
+                boolean denied = recursive && directory && !descend;
+                result.add(denied ? listed(caller, item.depth(), item.name(), item.fcb(), true) : item);
+                if (descend) pushChildren(pending, caller, tree, item.fcb().id(), item.depth() + 1);
+            }
+            return result;
+        }
+    }
+
+    private static Listed listed(Caller caller, int depth, String name, Fcb fcb, boolean denied) {
+        String owner = caller.identities().users[fcb.owner()].name();
+        String group = caller.identities().groups[fcb.group()].name();
+        return new Listed(depth, name, fcb, owner, group, denied);
+    }
+
+    private static int typeOrder(Fcb fcb) {
+        return switch (fcb.type()) {
+            case DIRECTORY -> 0;
+            case FILE -> 1;
+            case SYMBOLIC_LINK -> 2;
+        };
+    }
+
+    private static void pushChildren(ArrayDeque<Listed> pending, Caller caller, DirectoryHierarchy tree,
+                                     int directory, int depth) {
+        var children = new ArrayList<Listed>();
+        for (DirectoryEntry entry : tree.entries(directory)) {
+            children.add(listed(caller, depth, entry.name(), tree.active(entry.child()), false));
+        }
+        children.sort(Comparator.comparingInt((Listed item) -> typeOrder(item.fcb())).thenComparing(Listed::name));
+        // The stack pops the first sorted child first.
+        for (Listed child : children.reversed()) pending.push(child);
+    }
+
+    /**
+     * Removes a file, link or empty directory; with recursive also a nonempty directory. A final
+     * segment containing * or ? is a case-sensitive glob over its parent (r+x). Every match and
+     * every resource below it is checked before anything changes; then all removals commit once.
+     */
+    public void remove(Actor actor, int cwd, String pathOrPattern, boolean recursive, InUse inUse)
+            throws IOException {
+        Objects.requireNonNull(inUse);
+        synchronized (storage) {
+            Caller caller = caller(actor);
+            User user = caller.user();
+            var tree = storage.hierarchy();
+            var protectedIds = protectedIds(caller.identities());
+            var removals = new ArrayList<Removal>();
+            for (Removal target : targets(tree, user, cwd, pathOrPattern)) {
+                user.require(tree.active(target.parent()), 3);
+                collectPostorder(tree, user, target, recursive, protectedIds, inUse, removals);
+            }
+            try (var tx = storage.begin()) {
+                long time = storage.now();
+                for (Removal removal : removals)
+                    storage.prepareRemove(tx, tree, removal.parent(), removal.entry(), time);
+                tree.validateCandidate();
+                tx.commit();
+            }
+        }
+    }
+
+    private record Removal(int parent, DirectoryEntry entry) {}
+
+    private static Set<Integer> protectedIds(IdentityCatalog ids) {
+        var result = new HashSet<>(Set.of(0, 1, 2));
+        for (User u : ids.users) if (u != null) result.add(u.home());
+        return result;
+    }
+
+    private static boolean isGlob(String name) {
+        return name.indexOf('*') >= 0 || name.indexOf('?') >= 0;
+    }
+
+    private static List<Removal> targets(DirectoryHierarchy tree, User user, int cwd, String pathOrPattern) {
+        int slash = pathOrPattern.lastIndexOf('/');
+        String last = pathOrPattern.substring(slash + 1);
+        if (!isGlob(last)) {
+            var parent = tree.resolveAuthorized(cwd, pathOrPattern, RESOLVE_PARENT, user);
+            int parentId = parent.resource().id();
+            return List.of(new Removal(parentId, tree.lookup(parentId, parent.finalName())));
+        }
+        String directoryPath = slash < 0 ? "." : slash == 0 ? "/" : pathOrPattern.substring(0, slash);
+        Fcb directory = tree.resolveAuthorized(cwd, directoryPath, FOLLOW_FINAL_LINK, user).resource();
+        user.require(directory, 5);
+        Pattern glob = globPattern(last);
+        var matches = new ArrayList<Removal>();
+        for (DirectoryEntry entry : tree.entries(directory.id()))
+            if (glob.matcher(entry.name()).matches()) matches.add(new Removal(directory.id(), entry));
+        if (matches.isEmpty()) throw new DirectoryHierarchy.MissingEntry();
+        matches.sort(Comparator.comparing(removal -> removal.entry().name()));
+        return matches;
+    }
+
+    /** * is zero or more characters and ? exactly one; everything else is literal. */
+    static Pattern globPattern(String glob) {
+        var regex = new StringBuilder();
+        glob.codePoints().forEach(c -> {
+            if (c == '*') regex.append(".*");
+            else if (c == '?') regex.append('.');
+            else regex.append(Pattern.quote(Character.toString(c)));
+        });
+        return Pattern.compile(regex.toString(), Pattern.DOTALL);
+    }
+
+    private static void collectPostorder(DirectoryHierarchy tree, User user, Removal root, boolean recursive,
+                                         Set<Integer> protectedIds, InUse inUse, List<Removal> removals) {
+        // Each frame is visited twice: first to push its children, then to emit it after them.
+        record Frame(Removal removal, boolean expanded) {}
+        var pending = new ArrayDeque<Frame>();
+        pending.push(new Frame(root, false));
+        while (!pending.isEmpty()) {
+            Frame frame = pending.pop();
+            Fcb resource = tree.active(frame.removal().entry().child());
+            if (frame.expanded()) {
+                removals.add(frame.removal());
+                continue;
+            }
+            if (protectedIds.contains(resource.id())) throw new ProtectedResource();
+            if (inUse.openFiles().contains(resource.id())) throw new ResourceOpen();
+            if (inUse.workingDirectories().contains(resource.id())) throw new DirectoryInUse();
+            pending.push(new Frame(frame.removal(), true));
+            if (resource.type() != Fcb.Type.DIRECTORY) continue;
+            List<DirectoryEntry> children = tree.entries(resource.id());
+            if (children.isEmpty()) continue;
+            if (!recursive) throw new DirectoryHierarchy.NotEmpty();
+            // Removing the contents lists the directory (r+x) and changes its entries (w+x).
+            user.require(resource, 7);
+            for (DirectoryEntry child : children) pending.push(new Frame(new Removal(resource.id(), child), false));
+        }
+    }
+
+    /**
+     * Renames or moves a resource without overwriting. An existing destination directory receives
+     * the source name. The FCB, its content, open handles and CWDs that reference it are preserved.
+     */
+    public void move(Actor actor, int cwd, String source, String destination) throws IOException {
+        synchronized (storage) {
+            Caller caller = caller(actor);
+            User user = caller.user();
+            var tree = storage.hierarchy();
+            var from = tree.resolveAuthorized(cwd, source, RESOLVE_PARENT, user);
+            int oldParent = from.resource().id();
+            DirectoryEntry entry = tree.lookup(oldParent, from.finalName());
+            if (protectedIds(caller.identities()).contains(entry.child())) throw new ProtectedResource();
+            int newParent;
+            String name;
+            Fcb existing = existingDestination(tree, user, cwd, destination);
+            if (existing == null) {
+                var to = tree.resolveAuthorized(cwd, destination, RESOLVE_PARENT, user);
+                newParent = to.resource().id();
+                name = to.finalName();
+            } else if (existing.type() == Fcb.Type.DIRECTORY) {
+                newParent = existing.id();
+                name = from.finalName();
+            } else {
+                throw new DirectoryHierarchy.AlreadyExists();
+            }
+            user.require(tree.active(oldParent), 3);
+            user.require(tree.active(newParent), 3);
+            try (var tx = storage.begin()) {
+                storage.prepareMove(tx, tree, oldParent, entry, newParent, name, storage.now());
+                tree.validateCandidate();
+                tx.commit();
+            }
+        }
+    }
+
+    /** Returns the resource a destination names, or null when only its final component is missing. */
+    private static Fcb existingDestination(DirectoryHierarchy tree, User user, int cwd, String destination) {
+        try {
+            return tree.resolveAuthorized(cwd, destination, FOLLOW_FINAL_LINK, user).resource();
+        } catch (DirectoryHierarchy.MissingEntry missing) {
+            // Rethrows when an intermediate component is the one missing.
+            tree.resolveAuthorized(cwd, destination, RESOLVE_PARENT, user);
+            return null;
+        }
+    }
+
+    /** Exact-name search below a directory; reads no file content and never follows links. */
+    public Search whereis(Actor actor, int cwd, String name, String path) throws IOException {
+        DirectoryEntry.validateName(name);
+        synchronized (storage) {
+            User user = activeActor(actor);
+            var tree = storage.hierarchy();
+            Fcb start = tree.resolveAuthorized(cwd, path, FOLLOW_FINAL_LINK, user).resource();
+            if (start.type() != Fcb.Type.DIRECTORY) throw new DirectoryHierarchy.InvalidType();
+            user.require(start, 5);
+            var matches = new ArrayList<String>();
+            int skipped = 0;
+            var pending = new ArrayDeque<Integer>();
+            pending.push(start.id());
+            while (!pending.isEmpty()) {
+                int directory = pending.pop();
+                for (DirectoryEntry entry : tree.entries(directory)) {
+                    Fcb child = tree.active(entry.child());
+                    if (entry.name().equals(name)) matches.add(tree.path(child.id()));
+                    if (child.type() != Fcb.Type.DIRECTORY) continue;
+                    if (permits(user, child, 5)) pending.push(child.id());
+                    else skipped++;
+                }
+            }
+            Collections.sort(matches);
+            return new Search(matches, skipped);
         }
     }
 

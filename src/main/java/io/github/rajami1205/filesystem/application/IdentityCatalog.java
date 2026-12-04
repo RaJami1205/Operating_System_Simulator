@@ -1,5 +1,6 @@
 package io.github.rajami1205.filesystem.application;
 
+import io.github.rajami1205.filesystem.model.disk.CapacityExceeded;
 import io.github.rajami1205.filesystem.model.disk.DiskGeometry;
 import io.github.rajami1205.filesystem.model.disk.Fcb;
 import io.github.rajami1205.filesystem.model.identity.Identity.Group;
@@ -23,7 +24,7 @@ final class IdentityCatalog {
 
     static int firstFree(Object[] slots, int start) {
         for (int i = start; i < slots.length; i++) if (slots[i] == null) return i;
-        throw new IllegalArgumentException("Identity table full");
+        throw new CapacityExceeded("Identity table full");
     }
 
     void validate(DirectoryHierarchy tree) {

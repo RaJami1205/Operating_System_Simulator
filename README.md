@@ -45,6 +45,7 @@ Aplicación de escritorio desarrollada en **Java 25 + JavaFX** para explorar vis
 - [📦 Requisitos](#-requisitos)
 - [💻 Instalación y ejecución](#-instalación-y-ejecución)
 - [🖥️ Uso general](#️-uso-general)
+- [🗂️ Proyecto III — Virtual File System](#️-proyecto-iii--virtual-file-system)
 - [🧪 Testing y validación](#-testing-y-validación)
 - [🌿 GitFlow y DevOps](#-gitflow-y-devops)
 - [✅ Objetivos alcanzados](#-objetivos-alcanzados)
@@ -61,6 +62,7 @@ Aplicación de escritorio desarrollada en **Java 25 + JavaFX** para explorar vis
 | **Curso** | Principios de Sistemas Operativos |
 | **Proyecto I** | Gestor de Multiprocesos — base funcional y arquitectura |
 | **Proyecto II** | Multi-CPU, CPU Scheduling, Memory Management y Statistics |
+| **Proyecto III** | Virtual File System en consola (en desarrollo, ver [sección](#️-proyecto-iii--virtual-file-system)) |
 | **Estudiante** | Raúl Alfaro Rodríguez — 2023060456 |
 | **Estudiante** | Diego Araya Ureña — 2023071310 |
 | **Estado** | Proyecto II Implementado |
@@ -574,6 +576,181 @@ INT 20H
 > La edición de Arrival después de Load solo está permitida cuando la sesión se
 > encuentra en `PROGRAM_LOADED` y el Job sigue `PENDING`. Una vez admitido o
 > iniciada la ejecución, ese tiempo deja de ser editable.
+
+---
+
+# 🗂️ Proyecto III — Virtual File System
+
+Sistema de archivos virtual en consola: un disco binario `.fs` con MBR, Superblock, bitmap,
+tablas de usuarios/grupos/FCB y asignación indexada; usuarios, permisos y varias terminales
+conectadas al mismo disco. Es una aplicación **independiente** del simulador JavaFX
+(paquete `io.github.rajami1205.filesystem`) y no usa JavaFX.
+
+| Feature | Estado | Comandos |
+|---|---|---|
+| FS-F01–F06 | ✅ integrado | base: disco, asignación, directorios, seguridad, runtime |
+| FS-F07 | ✅ integrado (PR #90) | `format` `help` `clear` `exit` `whoami` `pwd` `cd` `su` `passwd` `useradd` `groupadd` |
+| FS-F08 | 🔄 en rama `feature/fs-resource-operations` | `mkdir` `touch` `ls` `rm` `mv` `whereis` |
+| FS-F09–F12 | ⏳ pendiente | `ln` `chmod` `chown` `chgrp` `cat` `less` `note` `viewFilesOpen` `infoFS` `viewFCB` `inspectFS` |
+
+## Generar la distribución
+
+```powershell
+.\mvnw.cmd --batch-mode --no-transfer-progress verify
+Expand-Archive target\filesystem.zip C:\REPOS\FileSystem_Demo -Force
+cd C:\REPOS\FileSystem_Demo
+```
+
+> [!TIP]
+> Extraiga fuera del repositorio: ahí se crean los discos `.fs` y el archivo temporal
+> `<disco>.fs.runtime`, que nunca deben subirse a Git. `-Force` actualiza el programa sin
+> borrar los discos existentes. `ii .` abre la carpeta en el Explorador.
+
+## Formas de ejecutarlo
+
+Todas se ejecutan desde la carpeta extraída (la que contiene `myFileSystem.class` y `lib\`).
+
+**1. PowerShell con el script de configuración** (forma literal del enunciado):
+
+```powershell
+. .\setup.ps1                              # classpath + acceso nativo, solo para esta sesión
+java myFileSystem                          # sin disco: permite format
+java myFileSystem miDiscoDuro.fs           # monta un disco existente y pide login
+java myFileSystem "discos de clase/mi disco.fs"   # rutas con espacios entre comillas
+```
+
+**2. PowerShell sin script** (todo en una línea):
+
+```powershell
+java --enable-native-access=ALL-UNNAMED -cp ".;lib/*" myFileSystem miDiscoDuro.fs
+```
+
+**3. CMD:**
+
+```bat
+set "CLASSPATH=.;lib/*"
+set "JDK_JAVA_OPTIONS=%JDK_JAVA_OPTIONS% --enable-native-access=ALL-UNNAMED"
+java myFileSystem miDiscoDuro.fs
+```
+
+**4. Linux:**
+
+```bash
+export CLASSPATH=".:lib/*"
+export JDK_JAVA_OPTIONS="${JDK_JAVA_OPTIONS:+$JDK_JAVA_OPTIONS }--enable-native-access=ALL-UNNAMED"
+java myFileSystem miDiscoDuro.fs
+```
+
+| Argumentos | Comportamiento |
+|---|---|
+| ninguno | Shell sin disco (`myFS [unmounted]>`): solo `format`, `help`, `clear`, `exit` |
+| disco existente | Monta el disco, pide usuario y contraseña (3 intentos) |
+| disco inexistente | Error; **nunca** se formatea automáticamente |
+| más de uno | Error de uso |
+
+> [!NOTE]
+> Las contraseñas solo se ocultan en una terminal real (Windows Terminal, PowerShell, CMD).
+> En la consola de un IDE pueden verse. `Ctrl+C` cancela la línea y `Ctrl+D` equivale a `exit`.
+
+## Primer uso: crear un disco
+
+```text
+myFS [unmounted]> format
+Archivo del disco: prueba.fs
+Nombre del volumen: Prueba
+Capacidad en MiB (1-1024) [10]:            ← Enter = valor por defecto
+Tamaño de bloque (512/1024/2048/4096) [512]:
+Asignación: INDEXED
+Contraseña de root: ****
+Confirmar contraseña: ****
+Vista previa del layout ...                ← bloques de MBR, Superblock, Bitmap, tablas y datos
+¿Formatear? (S/N): s
+Disco formateado. Sesión iniciada como root.
+root@Prueba:/root#
+```
+
+Si se responde `N`, las contraseñas no coinciden o un valor es inválido, **no se crea nada**.
+`format` nunca sobrescribe un archivo existente. El árbol inicial es `/`, `/root` (HOME de
+root) y `/user` (HOMEs de los usuarios).
+
+## Comandos
+
+El prompt es `usuario@volumen:/ruta$` (`#` si es root). `help` lista los comandos disponibles
+y `help <comando>` muestra su sintaxis.
+
+### Sesión e identidad (FS-F07)
+
+| Comando | Quién | Qué hace | Ejemplos |
+|---|---|---|---|
+| `format` | sin disco | Wizard que crea y formatea un disco nuevo | `format` |
+| `help [comando]` | todos | Ayuda generada desde el registro de comandos | `help`, `help rm` |
+| `clear` | todos | Limpia la pantalla | `clear` |
+| `exit` | todos | Cierra la sesión; la última terminal libera el disco | `exit` |
+| `whoami` | todos | Usuario, nombre completo, UID, grupo y HOME | `whoami` |
+| `pwd` | todos | Directorio actual | `pwd` |
+| `cd ruta` | todos (x) | Cambia de directorio | `cd /user/ana`, `cd ..`, `cd docs` |
+| `su [usuario]` | todos | Cambia de usuario (root por defecto); pide la contraseña del destino | `su`, `su ana` |
+| `passwd [usuario]` | todos / root | Propia: pide la actual. Root puede resetear la de otro | `passwd`, `passwd ana` |
+| `useradd usuario [--group grupo]` | root | Crea usuario + HOME `/user/<usuario>` | `useradd ana`, `useradd beto --group dev` |
+| `groupadd grupo` | root | Crea un grupo | `groupadd dev` |
+
+### Archivos y directorios (FS-F08)
+
+| Comando | Permiso necesario | Qué hace | Ejemplos |
+|---|---|---|---|
+| `mkdir ruta [ruta ...]` | w+x en el padre | Crea directorios; **todos o ninguno**. Sin `-p` | `mkdir docs`, `mkdir a a/b`, `mkdir "mis fotos"` |
+| `touch ruta` | w+x en el padre | Crea un archivo vacío; error si ya existe | `touch notas.txt`, `touch docs/a.txt` |
+| `ls [-R] [ruta]` | r+x | Tabla: tipo, permisos, dueño, grupo, tamaño, fecha. `-R` recorre el árbol | `ls`, `ls /user`, `ls -R /` |
+| `rm [-R] ruta_o_patrón` | w+x en el padre | Borra archivo o directorio vacío; `-R` borra el subárbol. `*` y `?` en el último nombre | `rm a.txt`, `rm -R docs`, `rm "*.txt"`, `rm "a?.log"` |
+| `mv origen destino` | w+x en ambos padres | Renombra o mueve; **nunca sobrescribe**. Si el destino es un directorio, entra con su nombre | `mv a.txt b.txt`, `mv b.txt docs`, `mv docs /user/ana/old` |
+| `whereis nombre [ruta]` | r+x | Busca un nombre exacto desde la ruta (o el directorio actual) | `whereis a.txt`, `whereis a.txt /` |
+
+Reglas generales:
+
+- **Rutas**: absolutas desde `/` o relativas al directorio actual; `.` y `..` permitidos.
+  Máximo 4096 bytes por ruta y 255 por nombre. Los nombres con espacios van entre comillas.
+- **Nombres de usuario/grupo**: solo minúsculas, dígitos, `_` y `-`, hasta 32 caracteres
+  (`^[a-z_][a-z0-9_-]{0,31}$`). El nombre completo sí admite mayúsculas, espacios y Unicode.
+- **Permisos**: dos dígitos octales, dueño y grupo (r=4, w=2, x=1). `70` = `rwx---`.
+  Si eres el dueño se usa el primer dígito, si no, el del grupo; root no tiene restricciones
+  de permisos. Por defecto: directorios y HOMEs `70`, archivos `60`, `/` y `/user` `75`.
+- **Protegidos**: `/`, `/root`, `/user` y los HOMEs no se pueden borrar, mover ni renombrar.
+- `rm` rechaza recursos abiertos por cualquier terminal y directorios que sean el directorio
+  actual de alguna sesión. Todas las operaciones son atómicas: si fallan, no cambia nada.
+
+## Varias terminales
+
+```powershell
+# Terminal A
+java myFileSystem prueba.fs        # inicia el runtime (si no existe) y pide login
+# Terminal B (misma carpeta)
+java myFileSystem prueba.fs        # se conecta al mismo runtime, sesión independiente
+```
+
+Cada terminal tiene su propio usuario y directorio actual. Mientras haya al menos una
+conectada existe `prueba.fs.runtime` junto al disco (binario, contiene un secreto: no se
+comparte). Al hacer `exit` en la última, el runtime guarda, borra ese archivo y libera el disco.
+
+## Cómo probarlo
+
+**Automático** (desde la raíz del repositorio):
+
+```powershell
+.\mvnw.cmd "-Dtest=OperationalFileSystemTest,RuntimeServerTest,CommandLineTest" test   # unitarias del FS
+.\mvnw.cmd --batch-mode --no-transfer-progress "-Dit.test=RuntimeIT" verify            # JVMs reales
+.\mvnw.cmd --batch-mode --no-transfer-progress verify                                  # suite completa
+```
+
+**Manual** (dos terminales, desde la distribución extraída):
+
+1. A: `java myFileSystem` → `format` → `useradd ana` → `useradd beto`.
+2. B: `java myFileSystem prueba.fs` → login como `ana` → `mkdir docs fotos` → `touch docs/a.txt` → `ls -R`.
+3. B: `mkdir x` → `cd x`. A (root): `rm -R /user/ana/x` → *el directorio es el directorio actual de una sesión*.
+4. A: `rm /user/ana` → *recurso protegido*. B (ana): `ls -R /` → `/root` aparece *sin acceso*.
+5. B: `touch a1.txt` `touch a2.txt` `touch b.txt` → `rm "a?.txt"` → queda solo `b.txt`.
+6. B: `mkdir p p/q` → `cd p/q`. A: `mv /user/ana/p /user/ana/r`. B: `pwd` → `/user/ana/r/q`.
+7. B: `whereis a.txt /` → encuentra `/user/ana/docs/a.txt` y avisa de los subárboles sin acceso.
+8. `exit` en ambas → `prueba.fs.runtime` desaparece. Volver a montar y `ls -R /user/ana`: todo persiste.
 
 ---
 

@@ -140,6 +140,12 @@ public final class VirtualDisk implements AutoCloseable {
         return header.volume();
     }
 
+    /** Creation time recorded in the validated Superblock, in epoch milliseconds. */
+    public long created() throws IOException {
+        var header = DiskHeaderCodec.validate(geometry, readBlock(0), readBlock(1));
+        return header.createdMillis();
+    }
+
     /** Prepare only a private staged image; the format authority controls validation and persistence. */
     public static void prepareSuperblockPublication(byte[] candidate) {
         DiskHeaderCodec.preparePublication(candidate);

@@ -23,6 +23,20 @@ public record Fcb(Type type, int mode, int id, int owner, int group, int parent,
         if (data + indices > g.allocatableBlocks()) throw new IllegalArgumentException("Impossible content size");
     }
 
+    /** Owner and group digits as rwx text plus the octal value, for example "rwxr-x 75". */
+    public static String modeText(int mode) {
+        int ownerBits = mode >> 3;
+        int groupBits = mode & 7;
+        return permissionText(ownerBits) + permissionText(groupBits) + " " + ownerBits + groupBits;
+    }
+
+    private static String permissionText(int bits) {
+        String read = (bits & 4) != 0 ? "r" : "-";
+        String write = (bits & 2) != 0 ? "w" : "-";
+        String execute = (bits & 1) != 0 ? "x" : "-";
+        return read + write + execute;
+    }
+
     public Fcb replace(int first, long length, long time) {
         return new Fcb(type, mode, id, owner, group, parent, first, length, created, time);
     }

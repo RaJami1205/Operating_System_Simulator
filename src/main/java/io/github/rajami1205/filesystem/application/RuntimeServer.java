@@ -165,7 +165,10 @@ final class RuntimeServer implements AutoCloseable {
         return t==GET_SESSION || t==SET_CWD || t==SWITCH_IDENTITY
                 || t==GET_PROFILE || t==USERADD || t==GROUPADD || t==PASSWD
                 || t==OPEN_READ || t==OPEN_EDIT || t==FILES_OPEN
-                || resourceOperation(t);
+                || resourceOperation(t) || view(t);
+    }
+    private static boolean view(int type) {
+        return type==INFO || type==VIEW_FCB || type==INSPECT;
     }
     private static boolean resourceOperation(int type) {
         return type==MKDIR || type==TOUCH || type==LIST || type==REMOVE || type==MOVE || type==WHEREIS
@@ -185,6 +188,7 @@ final class RuntimeServer implements AutoCloseable {
         if(requestType==READ_RANGE) return DATA;
         if(requestType==CLOSE) return OK;
         if(requestType==FILES_OPEN) return OPEN_FILES;
+        if(view(requestType)) return REPORT;
         return SESSION;
     }
     /** Validates the session under the Runtime lock and returns its Actor; the KDF then runs unlocked. */
@@ -280,6 +284,8 @@ final class RuntimeServer implements AutoCloseable {
             } else if(type==OPEN_READ || type==OPEN_EDIT || type==READ_RANGE || type==SAVE
                     || type==CLOSE || type==FILES_OPEN) {
                 return runFileAccess(s,type,b);
+            } else if(view(type)) {
+                return Report.encode(runView(s,type,b));
             } else end(b);
             if(type==GET_PROFILE) return profile(s);
             return type==EXIT ? EMPTY : s.snapshot();
@@ -401,6 +407,53 @@ final class RuntimeServer implements AutoCloseable {
             }
             default -> throw new Protocol();
         }
+    }
+    /** Runs under the Runtime lock, so the snapshot and the Runtime state it shows agree. */
+    private Report runView(Session s,int type,ByteBuffer b) throws IOException {
+        switch(type) {
+            case INFO -> {
+                end(b);
+                return fs.info(s.actor,activity());
+            }
+            case VIEW_FCB -> {
+                String path=text(b,MAX_PATH);
+                end(b);
+                return fs.viewFcb(s.actor,s.cwd,path,activity());
+            }
+            case INSPECT -> {
+                int view=Byte.toUnsignedInt(b.get());
+                int start=b.getInt();
+                int count=b.getInt();
+                String path=text(b,MAX_PATH);
+                end(b);
+                if(view<Inspection.MBR || view>Inspection.INTEGRITY) throw new Protocol();
+                return fs.inspect(s.actor,s.cwd,view,start,count,path,activity());
+            }
+            default -> throw new Protocol();
+        }
+    }
+    /** Sessions and handles as they are now, without the discovery secret. */
+    private Inspection.Activity activity() {
+        var sessionRows=new ArrayList<Inspection.SessionInfo>();
+        for(Session session:sessions) {
+            int uid=-1;
+            if(session.actor!=null) {
+                uid=session.actor.uid();
+            }
+            int sessionHandles=0;
+            for(Handle handle:handles.values()) {
+                if(handle.session().equals(session.id)) {
+                    sessionHandles++;
+                }
+            }
+            sessionRows.add(new Inspection.SessionInfo(session.id,session.state.name(),uid,session.cwd,sessionHandles));
+        }
+        var openHandles=new ArrayList<Inspection.OpenHandle>();
+        for(Handle handle:handles.values()) {
+            openHandles.add(new Inspection.OpenHandle(handle.fcb(),handle.write()));
+        }
+        return new Inspection.Activity(life.name(),discovery.instance(),discovery.pid(),discovery.port(),
+                sessionRows,openHandles);
     }
     /** Global counts for every authenticated caller; per-handle detail only for root. */
     private RuntimeClient.OpenFiles openFiles(Session s) throws IOException {

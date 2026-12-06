@@ -102,7 +102,7 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
-    private static void validateIdentities(IndexedStorage storage) throws IOException {
+    static void validateIdentities(IndexedStorage storage) throws IOException {
         try (var tx = storage.begin()) { tx.identities().validate(tx.hierarchy()); }
     }
 
@@ -418,6 +418,37 @@ public final class OperationalFileSystem implements AutoCloseable {
                 username = ids.users[openerUid].name();
             }
             return new OpenFile(username, storage.absolutePath(fcbId));
+        }
+    }
+
+    // ---- FS-F12 read-only views ----------------------------------------------------------
+
+    /** infoFS: global figures for any authenticated caller. */
+    Report info(Actor actor, Inspection.Activity activity) throws IOException {
+        synchronized (storage) {
+            Caller caller = caller(actor);
+            var inspection = new Inspection(storage, storage.hierarchy(), caller.identities(), activity);
+            return inspection.info();
+        }
+    }
+
+    /** viewFCB: the metadata and blocks of one resource the caller may read. */
+    Report viewFcb(Actor actor, int cwd, String path, Inspection.Activity activity) throws IOException {
+        synchronized (storage) {
+            Caller caller = caller(actor);
+            var inspection = new Inspection(storage, storage.hierarchy(), caller.identities(), activity);
+            return inspection.viewFcb(caller.user(), cwd, path);
+        }
+    }
+
+    /** inspectFS: read-only internal structures, root only. */
+    Report inspect(Actor actor, int cwd, int view, int start, int count, String path,
+                   Inspection.Activity activity) throws IOException {
+        synchronized (storage) {
+            Caller caller = caller(actor);
+            if (caller.user().uid() != 0) throw denied();
+            var inspection = new Inspection(storage, storage.hierarchy(), caller.identities(), activity);
+            return inspection.inspect(caller.user(), cwd, view, start, count, path);
         }
     }
 

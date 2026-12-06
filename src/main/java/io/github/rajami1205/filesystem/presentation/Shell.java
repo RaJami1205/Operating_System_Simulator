@@ -1,6 +1,7 @@
 package io.github.rajami1205.filesystem.presentation;
 
 import io.github.rajami1205.filesystem.application.RuntimeClient;
+import io.github.rajami1205.filesystem.model.disk.Fcb;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -105,7 +106,13 @@ final class Shell {
                 new Command("note", "note path", "Edita un archivo existente (Ctrl+X: S guarda, N descarta, Esc sigue)",
                         Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::note),
                 new Command("viewFilesOpen", "viewFilesOpen", "Muestra los archivos abiertos (detalle solo root)",
-                        Availability.MOUNTED, 0, 0, Set.of(), Set.of(), this::viewFilesOpen));
+                        Availability.MOUNTED, 0, 0, Set.of(), Set.of(), this::viewFilesOpen),
+                new Command("infoFS", "infoFS", "Muestra el uso del disco y las tablas",
+                        Availability.MOUNTED, 0, 0, Set.of(), Set.of(), this::infoFS),
+                new Command("viewFCB", "viewFCB path", "Muestra el FCB, el espacio y la cadena de índices",
+                        Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::viewFCB),
+                new Command("inspectFS", "inspectFS view [args]", INSPECT_HELP,
+                        Availability.MOUNTED, 1, 3, Set.of(), Set.of(), this::inspectFS));
     }
 
     // ---- Session start -------------------------------------------------------------------
@@ -412,11 +419,7 @@ final class Shell {
 
     /** Owner and group digits as rwx text plus the octal value, for example "rwxr-x 75". */
     static String modeText(int mode) {
-        return permissionText(mode >> 3) + permissionText(mode & 7) + " " + (mode >> 3) + (mode & 7);
-    }
-
-    private static String permissionText(int bits) {
-        return ((bits & 4) != 0 ? "r" : "-") + ((bits & 2) != 0 ? "w" : "-") + ((bits & 1) != 0 ? "x" : "-");
+        return Fcb.modeText(mode);
     }
 
     private void rm(CommandLine.Arguments arguments) throws IOException {
@@ -597,6 +600,81 @@ final class Shell {
             String opened = LISTING_TIME.format(Instant.ofEpochMilli(item.opened()));
             print(String.format(OPEN_FILE_ROW, session, sanitize(item.username()), mode, opened, sanitize(item.path())));
         }
+    }
+
+    // ---- Visualization (FS-F12) ------------------------------------------------------------
+
+    private static final String INSPECT_HELP = "Estructuras internas, solo root: mbr | superblock | "
+            + "bitmap [start] [count] | block id | fcb | file path | directories [path] | users | groups | "
+            + "sessions | runtime | integrity";
+    /** inspectFS view names in the order of their protocol codes 1 to 12. */
+    private static final List<String> INSPECT_VIEWS = List.of("mbr", "superblock", "bitmap", "block", "fcb",
+            "file", "directories", "users", "groups", "sessions", "runtime", "integrity");
+    private static final int DEFAULT_BITMAP_COUNT = 1024;
+
+    private void infoFS(CommandLine.Arguments arguments) throws IOException {
+        ReportView.render(terminal, client.info());
+    }
+
+    private void viewFCB(CommandLine.Arguments arguments) throws IOException {
+        String path = arguments.positional().getFirst();
+        ReportView.render(terminal, client.viewFcb(path));
+    }
+
+    private void inspectFS(CommandLine.Arguments arguments) throws IOException {
+        List<String> positional = arguments.positional();
+        String viewName = positional.getFirst();
+        int viewIndex = INSPECT_VIEWS.indexOf(viewName);
+        if (viewIndex < 0) {
+            throw new IllegalArgumentException("vista desconocida: " + sanitize(viewName) + " (use help inspectFS)");
+        }
+        List<String> rest = positional.subList(1, positional.size());
+        int start = 0;
+        int count = 0;
+        String path = "";
+        switch (viewName) {
+            case "bitmap" -> {
+                requireArguments(rest, 0, 2);
+                if (rest.size() >= 1) {
+                    start = number(rest.get(0));
+                }
+                count = DEFAULT_BITMAP_COUNT;
+                if (rest.size() == 2) {
+                    count = number(rest.get(1));
+                }
+            }
+            case "block" -> {
+                requireArguments(rest, 1, 1);
+                start = number(rest.getFirst());
+            }
+            case "file" -> {
+                requireArguments(rest, 1, 1);
+                path = rest.getFirst();
+            }
+            case "directories" -> {
+                requireArguments(rest, 0, 1);
+                path = "/";
+                if (rest.size() == 1) {
+                    path = rest.getFirst();
+                }
+            }
+            default -> requireArguments(rest, 0, 0);
+        }
+        int viewCode = viewIndex + 1;
+        ReportView.render(terminal, client.inspect(viewCode, start, count, path));
+    }
+
+    private static void requireArguments(List<String> rest, int minimum, int maximum) {
+        if (rest.size() < minimum || rest.size() > maximum) {
+            throw new IllegalArgumentException("argumentos inválidos para esta vista (use help inspectFS)");
+        }
+    }
+
+    private static int number(String text) {
+        if (!text.matches("[0-9]{1,9}")) {
+            throw new IllegalArgumentException("se esperaba un número entero no negativo: " + sanitize(text));
+        }
+        return Integer.parseInt(text);
     }
 
     // ---- Input and output ----------------------------------------------------------------

@@ -44,7 +44,7 @@ class PagerTest {
         try (var terminal = new DumbTerminal(new ByteArrayInputStream(new byte[0]), output)) {
             new Pager(terminal, "t", source, prompt -> {
                 prompts.incrementAndGet();
-                return "";
+                return prompt.startsWith("q +") ? "q" : "";
             }).run();
         }
         String shown = output.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");

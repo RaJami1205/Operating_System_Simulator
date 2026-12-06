@@ -243,6 +243,9 @@ final class Pager {
                     out.println("(fin de " + title + ")");
                 }
                 terminal.flush();
+                while (!input.ask("q + Enter para salir: ").strip().equalsIgnoreCase("q")) {
+                    // The READ handle stays bound until quit or client EOF.
+                }
                 return;
             }
             terminal.flush();

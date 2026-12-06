@@ -7,7 +7,7 @@ JavaFX del mismo repositorio (paquete `io.github.rajami1205.filesystem`).
 | Documento | Contenido |
 |---|---|
 | Este archivo | Requisitos, instalación y formas de ejecutarlo |
-| [Comandos](../../README.md#️-proyecto-iii--virtual-file-system) | Referencia de los 26 comandos, en el README principal |
+| [Comandos](../../README.md#️-proyecto-iii--virtual-file-system) | Referencia de los comandos, en el README principal |
 | [disco.md](disco.md) | Formato binario del disco, byte por byte |
 | [arquitectura.md](arquitectura.md) | Capas, runtime, protocolo IPC y seguridad |
 | [pruebas.md](pruebas.md) | Pruebas automáticas, aceptación manual y limitaciones |
@@ -67,7 +67,6 @@ En CMD: `set "CLASSPATH=.;lib/*"` y
 
 - **Windows Terminal + PowerShell**: terminal principal; contraseñas ocultas, colores, flechas,
   `Ctrl+X` y `q` en modo raw.
-- **Consola de un IDE o entrada redirigida**: JLine usa una terminal básica. Las contraseñas se
-  ven, `less` y `note` usan su modo por líneas (ver README principal) y no hay colores. En
+- **Consola de un IDE o entrada redirigida**: JLine usa una terminal básica. La entrada interactiva de contraseñas se cancela si el eco no se puede controlar; `less` y `note` usan su modo por líneas (ver README principal) y no hay colores. En
   Windows, para texto no ASCII con entrada redirigida agregue
   `-Dstdin.encoding=UTF-8 -Dstdout.encoding=UTF-8`.

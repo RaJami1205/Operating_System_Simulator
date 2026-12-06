@@ -130,12 +130,12 @@ final class Editor {
                     case END -> buffer.end();
                     case BACKSPACE -> buffer.backspace();
                     case DELETE -> buffer.delete();
-                    case ENTER -> buffer.newline();
-                    case TAB -> buffer.insert(TAB);
+                    case ENTER -> { if (!buffer.newline()) notice = "Límite de 1 MiB"; }
+                    case TAB -> { if (!buffer.insert(TAB)) notice = "Límite de 1 MiB"; }
                     case TEXT -> {
                         // Unknown escape sequences and other control keys are ignored, never inserted.
                         if (typed.chars().noneMatch(Character::isISOControl)) {
-                            buffer.insert(typed);
+                            if (!buffer.insert(typed)) notice = "Límite de 1 MiB";
                         }
                     }
                     default -> { }
@@ -232,10 +232,18 @@ final class Editor {
         out.println("Escriba el nuevo contenido; reemplaza todo el archivo. Una línea con solo "
                 + END_OF_INPUT + " termina.");
         terminal.flush();
+        int bytes = 0;
         var text = new StringBuilder();
         while (true) {
             String line = input.ask("");
             if (!line.equals(END_OF_INPUT)) {
+                int length = TextBuffer.utf8Size(line);
+                if (length >= MAX_BYTES - bytes) {
+                    out.println("Límite de 1 MiB; línea omitida");
+                    terminal.flush();
+                    continue;
+                }
+                bytes += length + 1;
                 text.append(line).append('\n');
                 continue;
             }

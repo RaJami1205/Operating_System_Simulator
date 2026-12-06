@@ -110,6 +110,8 @@ final class Shell {
                         Availability.MOUNTED, 0, 0, Set.of(), Set.of(), this::viewFilesOpen),
                 new Command("infoFS", "infoFS", "Muestra el nombre, el tamaño, el espacio utilizado y el disponible",
                         Availability.MOUNTED, 0, 0, Set.of(), Set.of(), this::infoFS),
+                new Command("inspectFS","inspectFS mbr|superblock|bitmap [start] [count]|block blockId|fcb|file path|directories [path]|users|groups|sessions|runtime|integrity",
+                        "Inspección física y lógica (root)",Availability.MOUNTED,1,3,Set.of(),Set.of(),this::inspect),
                 new Command("viewFCB", "viewFCB path", "Muestra el FCB de un archivo, directorio o link",
                         Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::viewFCB));
     }
@@ -374,39 +376,50 @@ final class Shell {
 
     private static final DateTimeFormatter LISTING_TIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault());
-    private static final String LISTING_ROW = "%-5s %-9s %-12s %-12s %10s  %-16s  %s";
+    static String listingRow(int width,String type,String mode,String owner,String group,String size,String time,String name) {
+        String prefix=width<80 ? column(type,5)+" "
+                : width<120 ? column(type,5)+" "+column(mode,9)+" "+column(size,10)+" "
+                : column(type,5)+" "+column(mode,9)+" "+column(owner,16)+" "+column(group,16)
+                        +" "+column(size,12)+" "+column(time,16)+" ";
+        var line=new AttributedString(prefix+name);
+        if (line.columnLength()<=width) return line.toString();
+        return line.columnSubSequence(0,Math.max(0,width-1)).toString()+"…";
+    }
+
+    private static String column(String text,int width) {
+        var clipped=new AttributedString(text).columnSubSequence(0,width);
+        return clipped+" ".repeat(Math.max(0,width-clipped.columnLength()));
+    }
 
     private void ls(CommandLine.Arguments arguments) throws IOException {
-        boolean recursive = arguments.flags().contains("-R");
-        String path = arguments.positional().isEmpty() ? "." : arguments.positional().getFirst();
-        List<RuntimeClient.Listed> items = client.list(path, recursive);
-        if (items.isEmpty()) {
-            printStyled("(directorio vacío)", AttributedStyle.BRIGHT);
-            return;
-        }
-        printStyled(String.format(LISTING_ROW, "TIPO", "PERMISOS", "DUEÑO", "GRUPO", "TAMAÑO", "MODIFICADO", "NOMBRE"),
-                AttributedStyle.CYAN);
-        for (RuntimeClient.Listed item : items) {
-            String name = "  ".repeat(item.depth()) + sanitize(item.name()) + (item.type() == 2 ? "/" : "");
-            if (item.type() == 3) {
-                name += " -> " + sanitize(item.target());
+        boolean recursive=arguments.flags().contains("-R");
+        String path=arguments.positional().isEmpty() ? "." : arguments.positional().getFirst();
+        int width=terminal.getWidth()>0 ? terminal.getWidth() : 80;
+        boolean[] first={true};
+        client.listPages(path,recursive,items->{
+            if(items.isEmpty()) { printStyled("(directorio vacío)",AttributedStyle.BRIGHT); return; }
+            if(first[0]) {
+                printStyled(listingRow(width,"TIPO","PERMISOS","DUEÑO","GRUPO","TAMAÑO","MODIFICADO","NOMBRE"),AttributedStyle.CYAN);
+                first[0]=false;
             }
-            if (item.denied()) {
-                name += "  [sin acceso: contenido omitido]";
+            for (var item:items) {
+                String name="  ".repeat(Math.min(item.depth(),Math.max(1,width/6)))+sanitize(item.name())+(item.type()==2?"/":"");
+                if(item.type()==3) name+=" -> "+sanitize(item.target());
+                if(item.denied()) name="[sin acceso] "+name;
+                String time=LISTING_TIME.format(Instant.ofEpochMilli(item.modified()));
+                String row=listingRow(width,typeLabel(item.type()),Fcb.modeText(item.mode()),sanitize(item.owner()),
+                        sanitize(item.group()),String.valueOf(item.size()),time,name);
+                if (item.denied()) {
+                    printStyled(row, AttributedStyle.YELLOW);
+                } else if (item.type() == 2) {
+                    printStyled(row, AttributedStyle.BLUE);
+                } else if (item.type() == 3) {
+                    printStyled(row, AttributedStyle.MAGENTA);
+                } else {
+                    print(row);
+                }
             }
-            String time = LISTING_TIME.format(Instant.ofEpochMilli(item.modified()));
-            String row = String.format(LISTING_ROW, typeLabel(item.type()), Fcb.modeText(item.mode()),
-                    sanitize(item.owner()), sanitize(item.group()), item.size(), time, name);
-            if (item.denied()) {
-                printStyled(row, AttributedStyle.YELLOW);
-            } else if (item.type() == 2) {
-                printStyled(row, AttributedStyle.BLUE);
-            } else if (item.type() == 3) {
-                printStyled(row, AttributedStyle.MAGENTA);
-            } else {
-                print(row);
-            }
-        }
+        });
     }
 
     private static String typeLabel(int type) {
@@ -575,7 +588,7 @@ final class Shell {
     }
 
     private void viewFilesOpen(CommandLine.Arguments arguments) throws IOException {
-        print("Total de archivos abiertos: " + client.openFiles());
+        printReport(client.openReport());
     }
 
     // ---- Visualization (FS-F12) ------------------------------------------------------------
@@ -586,7 +599,21 @@ final class Shell {
 
     private void viewFCB(CommandLine.Arguments arguments) throws IOException {
         String path = arguments.positional().getFirst();
-        printReport(client.viewFcb(path));
+        int page=0;
+        do {
+            var report=client.viewFcb(path,page);
+            printReport(report);
+            page=report.next();
+        } while(page!=0);
+    }
+
+    private void inspect(CommandLine.Arguments arguments) throws IOException {
+        int page=0;
+        do {
+            var report=client.inspection(arguments.positional(),page);
+            printReport(report);
+            page=report.next();
+        } while(page!=0);
     }
 
     /** One "name: value" line per field, with the values aligned. */
@@ -610,11 +637,37 @@ final class Shell {
 
     // shortcut: LineReader returns an immutable String that cannot be cleared; replace with raw reads if required.
     char[] askSecret(String question) {
-        // A dumb terminal (IDE console, redirected input) cannot hide input; masking there only redraws noise.
-        boolean dumbTerminal = terminal.getType().startsWith(Terminal.TYPE_DUMB);
-        Character mask = dumbTerminal ? null : '*';
-        String typed = promptReader.readLine(question, mask);
-        return typed.toCharArray();
+        if (terminal.getType().startsWith(Terminal.TYPE_DUMB)) {
+            try {
+                var provider = org.jline.terminal.spi.TerminalProvider.load("ffm");
+                return dumbSecret(question, System.console() != null && System.console().isTerminal()
+                        || provider.isSystemStream(org.jline.terminal.spi.SystemStream.Input));
+            } catch (IOException | LinkageError unavailable) {
+                printError("No se puede ocultar la contraseña en esta terminal");
+                throw new UserInterruptException("");
+            }
+
+        }
+        var saved = terminal.getAttributes();
+        try {
+            var hidden = new org.jline.terminal.Attributes(saved);
+            hidden.setLocalFlag(org.jline.terminal.Attributes.LocalFlag.ECHO, false);
+            terminal.setAttributes(hidden);
+            if (terminal.getAttributes().getLocalFlag(org.jline.terminal.Attributes.LocalFlag.ECHO)) {
+                printError("No se pudo desactivar el eco");
+                throw new UserInterruptException("");
+            }
+            return promptReader.readLine(question, '*').toCharArray();
+        } finally { terminal.setAttributes(saved); }
+    }
+
+    char[] dumbSecret(String question,boolean interactive) {
+        if (interactive) {
+            printError("Esta terminal no permite entrada sin eco");
+            throw new UserInterruptException("");
+        }
+        // A pipe has no terminal echo. The plain dumb reader also avoids masked redraws.
+        return promptReader.readLine(question).toCharArray();
     }
 
     private static void clearSecret(char[] secret) {

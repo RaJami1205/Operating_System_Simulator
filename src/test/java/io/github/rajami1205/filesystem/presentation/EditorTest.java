@@ -88,10 +88,32 @@ class EditorTest {
         assertEquals(List.of("ab"), saved);
         saved.clear();
         String full = "a".repeat(Editor.MAX_BYTES);
-        // S is refused before anything is sent; the editor stays open with the buffer, so N can still discard.
+        // Insertion is refused before the cursor or buffer changes.
         String keys = "\033[F" + "b" + CTRL_X + "s" + CTRL_X + "n";
-        assertEquals(Editor.Result.DISCARDED, edit(full, keys, saved));
+        assertEquals(Editor.Result.UNCHANGED, edit(full, keys, saved));
         assertEquals(List.of(), saved);
+    }
+
+    @Test void exactUtf8BudgetInBothModes() throws Exception {
+        String prefix="a".repeat(Editor.MAX_BYTES-4);
+        var buffer=new TextBuffer(prefix);
+        buffer.end();
+        assertTrue(buffer.insert("😀"));
+        int cursor=buffer.column();
+        assertFalse(buffer.insert("é"));
+        assertFalse(buffer.newline());
+        assertEquals(cursor,buffer.column());
+        assertEquals(prefix+"😀",buffer.text());
+        buffer.backspace();
+        assertTrue(buffer.insert("é"));
+        assertTrue(buffer.newline());
+        String exact=prefix+"日";
+        var answers=new ArrayDeque<>(List.of(exact,"extra",":x","s"));
+        var saved=new ArrayList<String>();
+        try(var terminal=new DumbTerminal(new ByteArrayInputStream(new byte[0]),new ByteArrayOutputStream())) {
+            new Editor(terminal,"t","",bytes->saved.add(new String(bytes,StandardCharsets.UTF_8)),p->answers.pop()).run();
+        }
+        assertEquals(List.of(exact+"\n"),saved);
     }
 
     @Test void lineModeReplacesTheContentWithTypedLines() throws Exception {

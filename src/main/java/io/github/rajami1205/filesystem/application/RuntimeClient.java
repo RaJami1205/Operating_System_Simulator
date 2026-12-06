@@ -432,7 +432,25 @@ public final class RuntimeClient implements AutoCloseable {
                          long size,long modified,String name,String target) {}
 
     public List<Listed> list(String path,boolean recursive) throws IOException {
-        var b=ByteBuffer.wrap(request(LIST,flaggedPath(recursive,path),LISTING));
+        var all=new ArrayList<Listed>();
+        listPages(path,recursive,all::addAll);
+        return all;
+    }
+
+    public void listPages(String path,boolean recursive,java.util.function.Consumer<List<Listed>> consumer)
+            throws IOException {
+        UUID token=Bootstrap.ZERO;
+        do {
+            byte[] query=flaggedPath(recursive,path);
+            var payload=ByteBuffer.allocate(query.length+16).put(query);
+            uuid(payload,token);
+            var b=ByteBuffer.wrap(request(LIST_PAGE,payload.array(),LIST_ROWS));
+            token=uuid(b);
+            consumer.accept(decodeRows(b));
+        } while (!token.equals(Bootstrap.ZERO));
+    }
+
+    private static List<Listed> decodeRows(ByteBuffer b) throws IOException {
         if(b.remaining()<4) throw new Protocol();
         int count=b.getInt();
         if(count<0) throw new Protocol();
@@ -574,6 +592,24 @@ public final class RuntimeClient implements AutoCloseable {
     }
 
     // ---- FS-F12 read-only views ----------------------------------------------------------
+
+    public Report inspection(List<String> args,int page) throws IOException {
+        if(args.isEmpty() || args.size()>3) throw new IllegalArgumentException("Uso: inspectFS subcomando [argumentos]");
+        var b=ByteBuffer.allocate(5+args.size()*(2+MAX_PATH));
+        b.putInt(page).put((byte)args.size());
+        for(String arg:args) putText(b,CharBuffer.wrap(arg),MAX_PATH);
+        return Report.decode(request(INSPECT,used(b),REPORT));
+    }
+
+    public Report openReport() throws IOException {
+        return Report.decode(request(OFT_REPORT,new byte[4],REPORT));
+    }
+
+    public Report viewFcb(String path,int page) throws IOException {
+        var b=ByteBuffer.allocate(6+MAX_PATH).putInt(page);
+        putText(b,CharBuffer.wrap(path),MAX_PATH);
+        return Report.decode(request(FCB_PAGE,used(b),REPORT));
+    }
 
     public Report info() throws IOException {
         return Report.decode(request(INFO,EMPTY,REPORT));

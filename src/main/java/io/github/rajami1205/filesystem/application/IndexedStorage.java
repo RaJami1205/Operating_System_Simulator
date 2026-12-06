@@ -77,6 +77,9 @@ public final class IndexedStorage implements AutoCloseable {
     VirtualDisk.Owner owner() throws IOException { return disk.owner(); }
     synchronized boolean faulted() { return faulted; }
 
+    private long revision;
+    synchronized long revision() { return revision; }
+
     void publishFormat() throws IOException {
         try (var tx = begin()) {
             VirtualDisk.prepareSuperblockPublication(tx.edit(1));
@@ -134,6 +137,18 @@ public final class IndexedStorage implements AutoCloseable {
     }
 
     /** Disk geometry for infoFS. */
+    AllocationBitmap bitmap() throws IOException { return disk.readBitmap(); }
+    Chain chain(Fcb fcb, AllocationBitmap bitmap) throws IOException {
+        return layout.traverse(fcb, bitmap, new BitSet());
+    }
+
+    byte[] inspectionBytes(int id, AllocationBitmap bitmap) throws IOException {
+        if (id < 0 || id >= g.totalBlocks()) throw new IllegalArgumentException("Bloque inválido");
+        // Redact whole credential-table blocks and never read free-block residue.
+        if (!bitmap.occupied(id) || id >= g.userStart() && id < g.groupStart()) return new byte[0];
+        return disk.readBlock(id);
+    }
+
     DiskGeometry geometry() { return g; }
 
     public synchronized void delete(int slot) throws IOException {
@@ -444,6 +459,7 @@ public final class IndexedStorage implements AutoCloseable {
                     completion.after(Step.WRITE);
                 }
                 disk.flush();
+                revision++;
                 completion.after(Step.FLUSH);
             } catch (IOException | RuntimeException primary) {
                 for (Change change : attempted.reversed()) {

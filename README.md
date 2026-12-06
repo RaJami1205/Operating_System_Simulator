@@ -593,7 +593,7 @@ conectadas al mismo disco. Es una aplicación **independiente** del simulador Ja
 | FS-F09 | ✅ integrado (PR #92) | `ln` `chmod` `chown` `chgrp` |
 | FS-F10 | ✅ integrado (PR #93) | `cat` `less` `viewFilesOpen` |
 | FS-F11 | ✅ integrado (PR #94) | `note` |
-| FS-F12 | ✅ integrado (PR #95) | `infoFS` `viewFCB` |
+| FS-F12 | ✅ integrado (PR #95) | `infoFS` `viewFCB` `inspectFS` |
 | FS-F13 | 🔄 en rama `feature/fs-final-integration` | documentación, CI Windows, prueba desde el ZIP |
 
 Documentación técnica en [docs/filesystem](docs/filesystem/README.md): instalación,
@@ -656,8 +656,7 @@ java myFileSystem miDiscoDuro.fs
 | más de uno | Error de uso |
 
 > [!NOTE]
-> Las contraseñas solo se ocultan en una terminal real (Windows Terminal, PowerShell, CMD).
-> En la consola de un IDE pueden verse. `Ctrl+C` cancela la línea y `Ctrl+D` equivale a `exit`.
+> La entrada interactiva de credenciales requiere control del eco. Si la consola no lo admite, la operación se cancela antes de leer la contraseña. La entrada redirigida sigue disponible para pruebas. `Ctrl+C` cancela la línea y `Ctrl+D` equivale a `exit`.
 
 ## Primer uso: crear un disco
 
@@ -807,7 +806,16 @@ Cómo funciona:
 | `infoFS` | cualquier usuario | Nombre del FileSystem, tamaño, espacio utilizado y disponible. El utilizado incluye los metadatos reservados (MBR, superbloque, bitmap y tablas); utilizado + disponible = tamaño |
 | `viewFCB ruta` | r en el recurso (para un link, r en su directorio) | El FCB: ID, nombre, ruta, tipo, permisos, dueño, grupo, creación, modificación, tamaño, primer índice, si está abierto y, para un link, su destino. **No sigue** el link final: muestra el FCB del link |
 
-Ambos salen de las estructuras reales del disco en el momento del comando; nada se escribe.
+La inspección es de solo lectura. infoFS concilia bloques y bytes, utilización, áreas y tablas.
+viewFCB muestra también los bloques de índice y datos ocupados, bytes asignados, overhead y fragmentación.
+viewFilesOpen cuenta FCB distintos y muestra a root cada apertura con sesión, modo, UID, ruta y fecha.
+
+**inspectFS (root)** admite mbr, superblock, bitmap [start] [count], block blockId, fcb, file path,
+directories [path], users, groups, sessions, runtime e integrity. El mapa muestra hasta 64 bloques:
+M metadatos, I índice, D directorio, F archivo, L enlace y libre. Para recorrerlo, cambie el inicio
+(por ejemplo, inspectFS bitmap 64 64). El volcado de bloque omite la tabla de credenciales y los
+bloques libres. Los informes largos y ls -R se reciben por páginas. Si cambia el disco durante el
+recorrido, vuelva a ejecutar la consulta.
 
 Reglas generales:
 
@@ -887,7 +895,7 @@ Validaciones automatizadas **reportadas** en el desarrollo del Proyecto II:
 |---|---:|---|
 | **Última baseline integrada en `dev` confirmada (A03)** | **1279** | BUILD SUCCESS · 0 failures/errors/skipped |
 | **Implementación A04 en `fix/a04-scheduling-numeric-safety`** | **1289** | BUILD SUCCESS · 0 failures/errors/skipped |
-| **Proyecto III (final, incluye las de Proyectos I y II)** | **1452** (1428 Surefire + 24 Failsafe) | BUILD SUCCESS · 0 failures/errors/skipped |
+| **Proyecto III (baseline antes de las correcciones finales)** | **1452** (1428 Surefire + 24 Failsafe) | BUILD SUCCESS · 0 failures/errors/skipped |
 
 > [!NOTE]
 > A04 superó su implementación y Final Diff Audit, pero **su merge hacia `dev` no está

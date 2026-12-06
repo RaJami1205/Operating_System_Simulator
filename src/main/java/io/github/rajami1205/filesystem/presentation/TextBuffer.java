@@ -9,10 +9,13 @@ import java.util.List;
  */
 final class TextBuffer {
     private final List<StringBuilder> lines = new ArrayList<>();
+    private int bytes;
     private int row;
     private int column;
 
     TextBuffer(String text) {
+        bytes = utf8Size(text);
+        if (bytes > Editor.MAX_BYTES) throw new IllegalArgumentException("El texto supera 1 MiB");
         for (String line : text.split("\n", -1)) {
             lines.add(new StringBuilder(line));
         }
@@ -52,19 +55,29 @@ final class TextBuffer {
     // ---- Editing ---------------------------------------------------------------------------
 
     /** Inserts typed text at the cursor; a '\n' splits the line. */
-    void insert(String text) {
+    static int utf8Size(String text) {
+        return text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+    }
+
+    boolean insert(String text) {
+        int extra = utf8Size(text);
+        if (extra > Editor.MAX_BYTES - bytes) return false;
+        bytes += extra;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             if (c == '\n') {
-                newline();
+                splitLine();
             } else {
                 current().insert(column, c);
                 column++;
             }
         }
+        return true;
     }
 
-    void newline() {
+    boolean newline() { return insert("\n"); }
+
+    private void splitLine() {
         StringBuilder line = current();
         String rest = line.substring(column);
         line.setLength(column);
@@ -77,9 +90,11 @@ final class TextBuffer {
     void backspace() {
         if (column > 0) {
             int start = current().offsetByCodePoints(column, -1);
+            bytes -= utf8Size(current().substring(start, column));
             current().delete(start, column);
             column = start;
         } else if (row > 0) {
+            bytes--;
             StringBuilder removed = lines.remove(row);
             row--;
             column = current().length();
@@ -91,8 +106,11 @@ final class TextBuffer {
     void delete() {
         StringBuilder line = current();
         if (column < line.length()) {
-            line.delete(column, line.offsetByCodePoints(column, 1));
+            int end = line.offsetByCodePoints(column, 1);
+            bytes -= utf8Size(line.substring(column, end));
+            line.delete(column, end);
         } else if (row + 1 < lines.size()) {
+            bytes--;
             line.append(lines.remove(row + 1));
         }
     }

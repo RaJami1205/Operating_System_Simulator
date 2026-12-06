@@ -28,7 +28,7 @@ final class RuntimeWire {
     static final int OPEN_EDIT=40, SAVE=41;
     static final int MAX_EDIT=1024*1024;
     // FS-F12: read-only views. Both reply REPORT (see Report.encode); 44 is unused.
-    static final int INFO=42, VIEW_FCB=43, REPORT=45;
+    static final int INFO=42, VIEW_FCB=43, REPORT=45, LIST_PAGE=46, LIST_ROWS=47, INSPECT=48, FCB_PAGE=49, OFT_REPORT=50;
     static final int MAX_NAME=32, MAX_FULL_NAME=128, MAX_VOLUME=64, MAX_PATH=4096, MAX_PASSWORD=512;
     static final int AUTH_FAILED=1, ACCESS_DENIED=2, INVALID_PROTOCOL=3, INVALID_REQUEST=4,
             CONNECTION_LIMIT=5, FILE_IN_USE=6, RUNTIME_UNAVAILABLE=7, RUNTIME_STOPPING=8,
@@ -80,6 +80,11 @@ final class RuntimeWire {
             // u8 flags, path
             case LIST, REMOVE -> n >= 3 && n <= 4099;
             // u32 count, then records (see RuntimeServer.encodeListing)
+            case LIST_PAGE -> n>=19 && n<=4115;
+            case LIST_ROWS -> n>=20;
+            case INSPECT -> n>=8 && n<=3*(2+MAX_PATH)+5;
+            case FCB_PAGE -> n>=6 && n<=4102;
+            case OFT_REPORT -> n==4;
             case LISTING -> n >= 4;
             // source, destination
             case MOVE -> n >= 4 && n <= 4098+4098;

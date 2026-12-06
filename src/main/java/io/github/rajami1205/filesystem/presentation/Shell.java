@@ -8,6 +8,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import org.jline.reader.EndOfFileException;
 import org.jline.reader.LineReader;
 import org.jline.reader.LineReaderBuilder;
@@ -94,7 +95,13 @@ final class Shell {
                 new Command("chown", "chown [-R] username path", "Cambia el dueño (solo root)",
                         Availability.MOUNTED, 2, 2, Set.of(), Set.of("-R"), this::chown),
                 new Command("chgrp", "chgrp [-R] groupname path", "Cambia el grupo (root o dueño)",
-                        Availability.MOUNTED, 2, 2, Set.of(), Set.of("-R"), this::chgrp));
+                        Availability.MOUNTED, 2, 2, Set.of(), Set.of("-R"), this::chgrp),
+                new Command("cat", "cat path", "Muestra el contenido de un archivo",
+                        Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::cat),
+                new Command("less", "less path", "Lee un archivo por páginas (flechas, PgUp/PgDn, Home/End, q)",
+                        Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::less),
+                new Command("viewFilesOpen", "viewFilesOpen", "Muestra los archivos abiertos (detalle solo root)",
+                        Availability.MOUNTED, 0, 0, Set.of(), Set.of(), this::viewFilesOpen));
     }
 
     // ---- Session start -------------------------------------------------------------------
@@ -479,6 +486,71 @@ final class Shell {
         printSuccess("Grupo de " + sanitize(path) + ": " + sanitize(groupName));
     }
 
+    /** Range size for cat and less; the Runtime accepts at most 64 KiB per read. */
+    static final int READ_CHUNK = 64 * 1024;
+
+    private void cat(CommandLine.Arguments arguments) throws IOException {
+        UUID handle = client.openRead(arguments.positional().getFirst());
+        try {
+            var decoder = new Utf8Stream();
+            long offset = 0;
+            String lastText = "";
+            boolean last = false;
+            while (!last) {
+                byte[] chunk = client.readRange(handle, offset, READ_CHUNK);
+                offset += chunk.length;
+                last = chunk.length < READ_CHUNK;
+                String text = sanitizeText(decoder.decode(chunk, last));
+                if (!text.isEmpty()) {
+                    terminal.writer().print(text);
+                    lastText = text;
+                }
+            }
+            if (offset == 0) {
+                printStyled("(archivo vacío)", AttributedStyle.BRIGHT);
+            } else if (!lastText.endsWith("\n")) {
+                terminal.writer().println();
+            }
+            terminal.flush();
+        } finally {
+            client.closeFile(handle);
+        }
+    }
+
+    private void less(CommandLine.Arguments arguments) throws IOException {
+        String path = arguments.positional().getFirst();
+        UUID handle = client.openRead(path);
+        try {
+            Pager.Source source = (offset, length) -> client.readRange(handle, offset, length);
+            new Pager(terminal, sanitize(path), source, this::ask).run();
+        } finally {
+            client.closeFile(handle);
+        }
+    }
+
+    private static final String OPEN_FILE_ROW = "%-8s  %-12s %-5s  %-16s  %s";
+
+    private void viewFilesOpen(CommandLine.Arguments arguments) throws IOException {
+        RuntimeClient.OpenFiles view = client.openFiles();
+        print("Archivos abiertos: " + view.files() + "  (handles: " + view.handles() + ")");
+        if (profile.uid() != 0) {
+            if (view.handles() > 0) {
+                printStyled("El detalle por sesión solo lo ve root.", AttributedStyle.BRIGHT);
+            }
+            return;
+        }
+        if (view.detail().isEmpty()) {
+            return;
+        }
+        printStyled(String.format(OPEN_FILE_ROW, "SESIÓN", "USUARIO", "MODO", "DESDE", "RUTA"), AttributedStyle.CYAN);
+        for (RuntimeClient.OpenFile item : view.detail()) {
+            String session = item.session().toString().substring(0, 8);
+            String mode = item.write() ? "WRITE" : "READ";
+            String opened = LISTING_TIME.format(Instant.ofEpochMilli(item.opened()));
+            print(String.format(OPEN_FILE_ROW, session, sanitize(item.username()), mode, opened, sanitize(item.path())));
+        }
+    }
+
     // ---- Input and output ----------------------------------------------------------------
 
     String ask(String question) {
@@ -522,6 +594,11 @@ final class Shell {
     /** Replaces control characters so stored names cannot inject terminal sequences. */
     static String sanitize(String text) {
         return text.replaceAll("\\p{Cc}", "?");
+    }
+
+    /** Like sanitize, but keeps line breaks and tabs so file content keeps its layout. */
+    static String sanitizeText(String text) {
+        return text.replaceAll("[\\p{Cc}&&[^\\n\\t]]", "?");
     }
 
     static String failureMessage(RuntimeClient.Failure failure) {

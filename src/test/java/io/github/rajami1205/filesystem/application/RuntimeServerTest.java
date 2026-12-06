@@ -446,6 +446,129 @@ class RuntimeServerTest {
         }
     }
 
+    // ---- FS-F10 file access --------------------------------------------------------------
+
+    UUID opened(RuntimeServer server,RuntimeServer.Session s,String path) throws IOException {
+        return uuid(ByteBuffer.wrap(server.execute(s,OPEN_READ,texts(path))));
+    }
+    static byte[] rangeRequest(UUID handle,long offset,int length) {
+        var b=ByteBuffer.allocate(28);
+        uuid(b,handle);
+        return b.putLong(offset).putInt(length).array();
+    }
+    static byte[] range(RuntimeServer server,RuntimeServer.Session s,UUID handle,long offset,int length) throws IOException {
+        return server.execute(s,READ_RANGE,ByteBuffer.wrap(rangeRequest(handle,offset,length)));
+    }
+    static byte[] handleBytes(UUID handle) {
+        var b=ByteBuffer.allocate(16);
+        uuid(b,handle);
+        return b.array();
+    }
+
+    @Test void readHandlesAreSharedRevalidatedAndReleased() throws Exception {
+        // Larger than one index block's 124 data references at 512 B, so the chain has two index blocks.
+        byte[] content=new byte[70000];
+        for(int i=0;i<content.length;i++) content[i]=(byte)(i*31);
+        try(var fs=create()) {
+            var root=fs.authenticate("root",pass);
+            int home=fs.createUser(root,"alice","Alice",null,pass,pass).home();
+            fs.createUser(root,"bob","Bob",null,pass,pass);
+            var alice=fs.authenticate("alice",pass);
+            fs.create(alice,home,"big",Fcb.Type.FILE);
+            fs.write(alice,home,"big",content);
+            fs.makeDirectories(alice,home,List.of("dir"));
+            fs.changeMode(alice,home,075,".");
+            fs.changeMode(alice,home,064,"big");
+        }
+        try(var fs=OperationalFileSystem.mount(path()); var server=new RuntimeServer(fs,UUID.randomUUID())) {
+            server.publish();
+            var a=session(server,"alice");
+            var b=session(server,"bob");
+            var r=session(server,"root");
+            var n=session(server,"bob");
+            try {
+                UUID ha=opened(server,a,"big");
+                assertEquals(RuntimeServer.State.READER,a.state);
+                assertThrows(Protocol.class,()->server.execute(a,LIST,ByteBuffer.wrap(flagged(0,"."))));
+                UUID hb=opened(server,b,"/user/alice/big");
+                assertEquals(2,server.snapshot().handles());
+                assertEquals(1,server.snapshot().distinctFiles());
+                assertEquals(FILE_IN_USE,assertThrows(RuntimeClient.Failure.class,
+                        ()->server.acquire(r,"/user/alice/big",true)).code);
+                assertEquals(FILE_IN_USE,errorCode(server,r,REMOVE,flagged(0,"/user/alice/big")));
+
+                var read=new ByteArrayOutputStream();
+                long offset=0;
+                boolean last=false;
+                while(!last) {
+                    byte[] chunk=range(server,a,ha,offset,MAX_READ);
+                    read.write(chunk);
+                    offset+=chunk.length;
+                    last=chunk.length<MAX_READ;
+                }
+                assertArrayEquals(content,read.toByteArray());
+                assertEquals(0,range(server,a,ha,content.length,10).length);
+                assertEquals(INVALID_REQUEST,errorCode(server,a,READ_RANGE,rangeRequest(ha,content.length+1,10)));
+                assertThrows(Protocol.class,()->range(server,a,ha,0,MAX_READ+1));
+                assertEquals(ACCESS_DENIED,errorCode(server,a,READ_RANGE,rangeRequest(hb,0,1)));
+
+                // The handle binds the FCB, so a move does not interrupt the reader.
+                assertEquals(0,errorCode(server,r,MOVE,bytes(texts("/user/alice/big","/user/alice/moved"))));
+                assertArrayEquals(Arrays.copyOf(content,3),range(server,b,hb,0,3));
+
+                var rootView=RuntimeClient.decodeOpenFiles(server.execute(r,FILES_OPEN,ByteBuffer.allocate(0)));
+                assertEquals(1,rootView.files());
+                assertEquals(2,rootView.handles());
+                var openers=rootView.detail().stream().map(RuntimeClient.OpenFile::username).sorted().toList();
+                assertEquals(List.of("alice","bob"),openers);
+                for(var item:rootView.detail()) {
+                    assertEquals("/user/alice/moved",item.path());
+                    assertFalse(item.write());
+                }
+                var bobView=RuntimeClient.decodeOpenFiles(server.execute(n,FILES_OPEN,ByteBuffer.allocate(0)));
+                assertEquals(new RuntimeClient.OpenFiles(1,2,List.of()),bobView);
+
+                // A revoked permission exposes no more bytes, but the handle can still be closed.
+                fs.changeMode(r.actor,0,060,"/user/alice/moved");
+                assertEquals(ACCESS_DENIED,errorCode(server,b,READ_RANGE,rangeRequest(hb,0,1)));
+                assertArrayEquals(Arrays.copyOf(content,1),range(server,a,ha,0,1));
+                assertEquals(0,errorCode(server,b,CLOSE,handleBytes(hb)));
+                assertEquals(RuntimeServer.State.COMMAND,b.state);
+                assertThrows(Protocol.class,()->server.execute(b,CLOSE,ByteBuffer.wrap(handleBytes(hb))));
+                assertEquals(ACCESS_DENIED,errorCode(server,a,CLOSE,handleBytes(UUID.randomUUID())));
+
+                // The type is checked before the permission bits.
+                assertEquals(INVALID_TYPE,errorCode(server,n,OPEN_READ,bytes(texts("/user/alice/dir"))));
+                assertEquals(NOT_FOUND,errorCode(server,n,OPEN_READ,bytes(texts("/user/alice/none"))));
+                assertEquals(ACCESS_DENIED,errorCode(server,n,OPEN_READ,bytes(texts("/user/alice/moved"))));
+                assertEquals(RuntimeServer.State.COMMAND,n.state);
+
+                // Disconnecting releases the reader's handle.
+                server.disconnect(a);
+                assertEquals(0,server.snapshot().handles());
+                assertEquals(0,errorCode(server,r,REMOVE,flagged(0,"/user/alice/moved")));
+            } finally {
+                server.disconnect(a);
+                server.disconnect(b);
+                server.disconnect(r);
+                server.disconnect(n);
+            }
+        }
+    }
+
+    @Test void openFilesGoldenBytesAndBounds() throws Exception {
+        var session=new UUID(0x0102030405060708L,0x090a0b0c0d0e0f10L);
+        var view=new RuntimeClient.OpenFiles(1,2,List.of(new RuntimeClient.OpenFile(session,false,"ana","/f",5)));
+        byte[] expected=HexFormat.of().parseHex(
+                "00000001"+"00000002"+"00000001"
+                +"0102030405060708090a0b0c0d0e0f10"+"00"+"0003616e61"+"00022f66"+"0000000000000005");
+        assertArrayEquals(expected,RuntimeServer.encodeOpenFiles(view));
+        assertEquals(view,RuntimeClient.decodeOpenFiles(expected));
+        assertThrows(Protocol.class,()->RuntimeClient.decodeOpenFiles(HexFormat.of().parseHex("000000020000000100000000")));
+        assertThrows(Protocol.class,()->RuntimeWire.size(DATA,MAX_READ+1));
+        assertThrows(Protocol.class,()->RuntimeWire.size(READ_RANGE,27));
+    }
+
     @Test void listingRecordGoldenBytes() throws Exception {
         var fcb=new Fcb(Fcb.Type.FILE,060,5,1,1,3,-1,0,0,7);
         var item=new OperationalFileSystem.Listed(1,"a",fcb,"u","users",false,"");

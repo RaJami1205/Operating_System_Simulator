@@ -74,6 +74,20 @@ public final class IdentityCodec {
         }
     }
 
+    /** Salt (16 B at 184) and hash (32 B at 200) are contiguous in every user record. */
+    private static final int CREDENTIAL_OFFSET = 184;
+
+    /** Zeroes the salt and hash of every record in one User Table page, for read-only inspection. */
+    public static void hideCredentials(DiskGeometry g, byte[] page) {
+        if (page.length != g.blockSize()) throw new IllegalArgumentException("Invalid identity page");
+        int recordsPerPage = g.blockSize() / Table.USERS.width;
+        int credentialBytes = Credential.SALT_BYTES + Credential.HASH_BYTES;
+        for (int position = 0; position < recordsPerPage; position++) {
+            int start = position * Table.USERS.width + CREDENTIAL_OFFSET;
+            Arrays.fill(page, start, start + credentialBytes, (byte) 0);
+        }
+    }
+
     public static Group group(DiskGeometry g, byte[] page, int slot) {
         var b = Table.GROUPS.record(g, page, slot);
         if (free(b)) return null;

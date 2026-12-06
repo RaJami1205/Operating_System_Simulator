@@ -671,4 +671,163 @@ class RuntimeServerTest {
                 +"0000000000000001"+"0000000000000007"+"00016c"+"000166");
         assertArrayEquals(expected,RuntimeServer.encodeListing(List.of(item,link)));
     }
+
+    // ---- FS-F12 visualization ------------------------------------------------------------
+
+    static Report report(RuntimeServer server,RuntimeServer.Session s,int type,byte[] payload) throws IOException {
+        try(var f=reply(server,s,type,payload)) {
+            assertEquals(REPORT,f.type());
+            return Report.decode(f.data());
+        }
+    }
+    static byte[] inspectRequest(int view,int start,int count,String path) throws IOException {
+        var b=ByteBuffer.allocate(9+2+MAX_PATH);
+        b.put((byte)view);
+        b.putInt(start);
+        b.putInt(count);
+        putText(b,CharBuffer.wrap(path),MAX_PATH);
+        return used(b);
+    }
+    static Report.Section section(Report report,String titleStart) {
+        for(var section:report.sections()) {
+            if(section.title().startsWith(titleStart)) return section;
+        }
+        throw new AssertionError("Missing section "+titleStart);
+    }
+    /** The second cell of the row whose first cell is field. */
+    static String value(Report report,String titleStart,String field) {
+        for(var row:section(report,titleStart).rows()) {
+            if(row.getFirst().equals(field)) return row.get(1);
+        }
+        throw new AssertionError("Missing field "+field);
+    }
+
+    @Test void visualizationViewsShowRealStructuresAndHideSecrets() throws Exception {
+        var geometry=new DiskGeometry(1<<20,512);
+        try(var fs=create()) {
+            var root=fs.authenticate("root",pass);
+            int home=fs.createUser(root,"alice","Alice",null,pass,pass).home();
+            fs.createUser(root,"bob","Bob",null,pass,pass);
+            var alice=fs.authenticate("alice",pass);
+            fs.create(alice,home,"a.txt",Fcb.Type.FILE);
+            fs.write(alice,home,"a.txt",new byte[600]);
+            fs.link(alice,home,"a.txt","ln");
+            fs.changeMode(alice,home,075,".");
+        }
+        // Root's salt and hash are random, so the persisted record cannot be all zero there.
+        byte[] image=Files.readAllBytes(path());
+        int rootCredential=geometry.userStart()*512+184;
+        byte[] persistedCredential=Arrays.copyOfRange(image,rootCredential,rootCredential+48);
+        assertFalse(Arrays.equals(new byte[48],persistedCredential));
+
+        try(var fs=OperationalFileSystem.mount(path()); var server=new RuntimeServer(fs,UUID.randomUUID())) {
+            server.publish();
+            var a=session(server,"alice");
+            var r=session(server,"root");
+            var b=session(server,"bob");
+            try {
+                // infoFS: any user; the categories add up to the whole disk.
+                Report info=report(server,b,INFO,EMPTY);
+                String usedBlocks=section(info,"Espacio").rows().get(5).get(1);
+                String freeBlocks=value(info,"Espacio","Libres");
+                assertEquals(geometry.totalBlocks(),Integer.parseInt(usedBlocks)+Integer.parseInt(freeBlocks));
+                assertEquals(String.valueOf(geometry.firstAllocatable()),
+                        section(info,"Espacio").rows().getFirst().get(1));
+                assertEquals("2",value(info,"Espacio","Datos de archivos"));
+                assertEquals("3 de 128",value(info,"Tablas","Usuarios"));
+                assertEquals(24,section(info,"Uso del disco").data().length);
+
+                // viewFCB: real chain and open status (alice reads in another session; READER allows no views).
+                UUID handle=opened(server,a,"a.txt");
+                Report fcb=report(server,r,VIEW_FCB,bytes(texts("/user/alice/a.txt")));
+                assertEquals("600 B",value(fcb,"Espacio","Tamaño lógico"));
+                assertEquals("2",value(fcb,"Espacio","Bloques de datos"));
+                assertEquals("424 B",value(fcb,"Espacio","Fragmentación interna"));
+                assertEquals("sí, 1 lectura(s)",value(fcb,"FCB","Abierto"));
+                assertEquals(2,section(fcb,"Cadena de índices").rows().size());
+                assertEquals(0,errorCode(server,a,CLOSE,handleBytes(handle)));
+
+                // A file needs r on itself (bob's group bits are 0); a link only r on its parent.
+                assertEquals(ACCESS_DENIED,errorCode(server,b,VIEW_FCB,bytes(texts("/user/alice/a.txt"))));
+                Report link=report(server,b,VIEW_FCB,bytes(texts("/user/alice/ln")));
+                assertEquals("a.txt",value(link,"FCB","Destino"));
+                assertEquals(NOT_FOUND,errorCode(server,b,VIEW_FCB,bytes(texts("/none"))));
+
+                // inspectFS is root only.
+                assertEquals(ACCESS_DENIED,errorCode(server,a,INSPECT,inspectRequest(Inspection.INTEGRITY,0,0,"")));
+                Report integrity=report(server,r,INSPECT,inspectRequest(Inspection.INTEGRITY,0,0,""));
+                for(var row:section(integrity,"Integridad").rows()) assertEquals("OK",row.get(1));
+
+                Report mbr=report(server,r,INSPECT,inspectRequest(Inspection.MBR,0,0,""));
+                byte[] sector=section(mbr,"Bytes").data();
+                assertEquals(512,sector.length);
+                assertEquals("OSFSIMG1",new String(sector,0,8,java.nio.charset.StandardCharsets.US_ASCII));
+
+                // A User Table block never carries salts or hashes; a free block shows no content.
+                Report users=report(server,r,INSPECT,inspectRequest(Inspection.BLOCK,geometry.userStart(),0,""));
+                byte[] userPage=section(users,"Contenido").data();
+                assertArrayEquals(new byte[48],Arrays.copyOfRange(userPage,184,232));
+                assertEquals("root",new String(userPage,24,4,java.nio.charset.StandardCharsets.US_ASCII));
+                Report free=report(server,r,INSPECT,inspectRequest(Inspection.BLOCK,geometry.totalBlocks()-1,0,""));
+                assertEquals(1,free.sections().size());
+                assertEquals("libre: no se muestra contenido residual",value(free,"Bloque","Contenido"));
+
+                // The map letters come from the real owners.
+                Report bitmap=report(server,r,INSPECT,inspectRequest(Inspection.BITMAP,geometry.firstAllocatable()-1,64,""));
+                String letters=new String(section(bitmap,"Bitmap").data(),java.nio.charset.StandardCharsets.US_ASCII);
+                assertEquals('M',letters.charAt(0));
+                for(char letter:"IDFL.".toCharArray()) assertTrue(letters.indexOf(letter)>=0,"letter "+letter);
+                assertEquals(-1,letters.indexOf('?'));
+                assertEquals(INVALID_REQUEST,errorCode(server,r,INSPECT,inspectRequest(Inspection.BITMAP,0,0,"")));
+                assertEquals(INVALID_REQUEST,errorCode(server,r,INSPECT,inspectRequest(Inspection.BITMAP,0,16385,"")));
+                assertEquals(INVALID_REQUEST,errorCode(server,r,INSPECT,inspectRequest(Inspection.BLOCK,geometry.totalBlocks(),0,"")));
+
+                // file traces entry → FCB → index → data → bitmap bits.
+                Report trace=report(server,r,INSPECT,inspectRequest(Inspection.FILE,0,0,"/user/alice/a.txt"));
+                assertEquals("a.txt",value(trace,"Entrada","Nombre en la entrada"));
+                var bits=section(trace,"Bitmap").rows();
+                assertEquals(3,bits.size());
+                for(var row:bits) assertTrue(row.get(3).endsWith("1 ocupado"));
+
+                Report tree=report(server,r,INSPECT,inspectRequest(Inspection.DIRECTORIES,0,0,"/"));
+                assertEquals("/",section(tree,"Directorios").rows().getFirst().getFirst());
+                assertEquals(INVALID_TYPE,errorCode(server,r,INSPECT,inspectRequest(Inspection.DIRECTORIES,0,0,"/user/alice/a.txt")));
+                assertEquals(3,section(report(server,r,INSPECT,inspectRequest(Inspection.SESSIONS,0,0,"")),"Sesiones").rows().size());
+                assertEquals(3,section(report(server,r,INSPECT,inspectRequest(Inspection.USERS,0,0,"")),"Usuarios").rows().size());
+
+                // No view ever carries the discovery secret.
+                String secret=HexFormat.of().formatHex(server.discovery.secret());
+                Report runtime=report(server,r,INSPECT,inspectRequest(Inspection.RUNTIME,0,0,""));
+                for(var row:section(runtime,"Runtime").rows()) assertFalse(row.get(1).toLowerCase().contains(secret));
+                assertThrows(Protocol.class,()->server.execute(r,INSPECT,ByteBuffer.wrap(inspectRequest(13,0,0,""))));
+            } finally {
+                server.disconnect(a);
+                server.disconnect(r);
+                server.disconnect(b);
+            }
+        }
+    }
+
+    @Test void reportGoldenBytesAndBounds() throws Exception {
+        var table=Report.table("T",List.of("a"),List.of(List.of("x")));
+        var map=Report.data("M",Report.Kind.MAP,7,new byte[]{'F'});
+        var report=new Report(List.of(table,map),false);
+        byte[] expected=HexFormat.of().parseHex(
+                "00"+"0002"
+                +"000154"+"01"+"000161"+"00000001"+"000178"+"00"+"0000000000000000"+"00000000"
+                +"00014d"+"00"+"00000000"+"02"+"0000000000000007"+"00000001"+"46");
+        byte[] encoded=Report.encode(report);
+        assertArrayEquals(expected,encoded);
+        Report decoded=Report.decode(encoded);
+        assertEquals(List.of(List.of("x")),decoded.sections().getFirst().rows());
+        assertArrayEquals(new byte[]{'F'},decoded.sections().get(1).data());
+        // A row count larger than the remaining bytes, an unknown kind or a short bar are rejected.
+        assertThrows(Protocol.class,()->Report.decode(HexFormat.of().parseHex("000001"+"000154"+"01"+"000161"+"7fffffff")));
+        assertThrows(Protocol.class,()->Report.decode(HexFormat.of().parseHex("000001"+"000154"+"00"+"00000000"+"09"+"0000000000000000"+"00000000")));
+        assertThrows(Protocol.class,()->Report.decode(HexFormat.of().parseHex("000001"+"000154"+"00"+"00000000"+"03"+"0000000000000000"+"00000001"+"00")));
+        RuntimeWire.size(INFO,0);
+        assertThrows(Protocol.class,()->RuntimeWire.size(INFO,1));
+        assertThrows(Protocol.class,()->RuntimeWire.size(INSPECT,10));
+        assertThrows(Protocol.class,()->RuntimeWire.size(VIEW_FCB,4099));
+    }
 }

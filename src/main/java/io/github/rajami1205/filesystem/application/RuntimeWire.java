@@ -27,6 +27,8 @@ final class RuntimeWire {
     // FS-F11: note opens a WRITE handle (reply OPENED) and saves the whole buffer at once.
     static final int OPEN_EDIT=40, SAVE=41;
     static final int MAX_EDIT=1024*1024;
+    // FS-F12: read-only views. All three reply REPORT (see Report.encode).
+    static final int INFO=42, VIEW_FCB=43, INSPECT=44, REPORT=45;
     static final int MAX_NAME=32, MAX_FULL_NAME=128, MAX_VOLUME=64, MAX_PATH=4096, MAX_PASSWORD=512;
     static final int AUTH_FAILED=1, ACCESS_DENIED=2, INVALID_PROTOCOL=3, INVALID_REQUEST=4,
             CONNECTION_LIMIT=5, FILE_IN_USE=6, RUNTIME_UNAVAILABLE=7, RUNTIME_STOPPING=8,
@@ -102,6 +104,12 @@ final class RuntimeWire {
             case FILES_OPEN -> n == 0;
             // u32 distinct files, u32 handles, u32 detail count, then records (see RuntimeServer.encodeOpenFiles)
             case OPEN_FILES -> n >= 12;
+            case INFO -> n == 0;
+            case VIEW_FCB -> n >= 2 && n <= 4098;
+            // u8 view, i32 start, i32 count, path (may be empty)
+            case INSPECT -> n >= 11 && n <= 9+4098;
+            // u8 truncated, u16 section count, then sections
+            case REPORT -> n >= 3;
             default -> false;
         };
         if (n < 0 || n > 8*1024*1024 || !valid) throw new Protocol();

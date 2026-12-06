@@ -133,6 +133,36 @@ public final class IndexedStorage implements AutoCloseable {
                 data - fcb.size(), overhead);
     }
 
+    // ---- FS-F12 read-only views ----------------------------------------------------------
+
+    DiskGeometry geometry() { return g; }
+
+    synchronized long created() throws IOException {
+        ready();
+        return disk.created();
+    }
+
+    synchronized byte[] block(int id) throws IOException {
+        ready();
+        return disk.readBlock(id);
+    }
+
+    synchronized AllocationBitmap bitmap() throws IOException {
+        ready();
+        return disk.readBitmap();
+    }
+
+    synchronized Fcb[] records() throws IOException {
+        ready();
+        return layout.records();
+    }
+
+    /** The index and data blocks of one resource, checked against the given bitmap. */
+    synchronized Chain chain(Fcb fcb, AllocationBitmap bitmap) throws IOException {
+        ready();
+        return layout.traverse(fcb, bitmap, new BitSet());
+    }
+
     public synchronized void delete(int slot) throws IOException {
         ready();
         if (slot == 0) throw new IllegalArgumentException("Permanent root slot");

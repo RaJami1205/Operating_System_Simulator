@@ -591,6 +591,26 @@ public final class RuntimeClient implements AutoCloseable {
         return new OpenFiles(files,handles,detail);
     }
 
+    // ---- FS-F12 read-only views ----------------------------------------------------------
+
+    public Report info() throws IOException {
+        return Report.decode(request(INFO,EMPTY,REPORT));
+    }
+
+    public Report viewFcb(String path) throws IOException {
+        return Report.decode(request(VIEW_FCB,pathPayload(path),REPORT));
+    }
+
+    /** view uses the inspectFS codes 1 mbr to 12 integrity; start and count serve bitmap and block. */
+    public Report inspect(int view,int start,int count,String path) throws IOException {
+        var b=ByteBuffer.allocate(1+4+4+2+MAX_PATH);
+        b.put((byte)view);
+        b.putInt(start);
+        b.putInt(count);
+        putText(b,CharBuffer.wrap(path),MAX_PATH);
+        return Report.decode(request(INSPECT,used(b),REPORT));
+    }
+
     private static byte[] pathPayload(String path) throws IOException {
         var b=ByteBuffer.allocate(2+MAX_PATH);
         putText(b,CharBuffer.wrap(path),MAX_PATH);

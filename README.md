@@ -50,7 +50,6 @@ Aplicación de escritorio desarrollada en **Java 25 + JavaFX** para explorar vis
 - [🌿 GitFlow y DevOps](#-gitflow-y-devops)
 - [✅ Objetivos alcanzados](#-objetivos-alcanzados)
 - [ℹ️ Decisiones y consideraciones](#️-decisiones-y-consideraciones)
-- [🎥 Video demostrativo](#-video-demostrativo)
 
 ---
 
@@ -62,10 +61,10 @@ Aplicación de escritorio desarrollada en **Java 25 + JavaFX** para explorar vis
 | **Curso** | Principios de Sistemas Operativos |
 | **Proyecto I** | Gestor de Multiprocesos — base funcional y arquitectura |
 | **Proyecto II** | Multi-CPU, CPU Scheduling, Memory Management y Statistics |
-| **Proyecto III** | Virtual File System en consola (en desarrollo, ver [sección](#️-proyecto-iii--virtual-file-system)) |
+| **Proyecto III** | Virtual File System en consola (ver [sección](#️-proyecto-iii--virtual-file-system)) |
 | **Estudiante** | Raúl Alfaro Rodríguez — 2023060456 |
 | **Estudiante** | Diego Araya Ureña — 2023071310 |
-| **Estado** | Proyecto II Implementado |
+| **Estado** | Proyectos I, II y III implementados |
 
 > [!NOTE]
 > Este es un **simulador académico**: no implementa un Kernel real ni administra el hardware o
@@ -594,7 +593,12 @@ conectadas al mismo disco. Es una aplicación **independiente** del simulador Ja
 | FS-F09 | ✅ integrado (PR #92) | `ln` `chmod` `chown` `chgrp` |
 | FS-F10 | ✅ integrado (PR #93) | `cat` `less` `viewFilesOpen` |
 | FS-F11 | ✅ integrado (PR #94) | `note` |
-| FS-F12 | 🔄 en rama `feature/fs-visualization` | `infoFS` `viewFCB` `inspectFS` |
+| FS-F12 | ✅ integrado (PR #95) | `infoFS` `viewFCB` `inspectFS` |
+| FS-F13 | 🔄 en rama `feature/fs-final-integration` | documentación, CI Windows, prueba desde el ZIP |
+
+Documentación técnica en [docs/filesystem](docs/filesystem/README.md): instalación,
+[formato del disco](docs/filesystem/disco.md), [arquitectura y runtime](docs/filesystem/arquitectura.md),
+[pruebas y limitaciones](docs/filesystem/pruebas.md) y [guion de demo](docs/filesystem/demo.md).
 
 ## Generar la distribución
 
@@ -904,6 +908,7 @@ Validaciones automatizadas **reportadas** en el desarrollo del Proyecto II:
 |---|---:|---|
 | **Última baseline integrada en `dev` confirmada (A03)** | **1279** | BUILD SUCCESS · 0 failures/errors/skipped |
 | **Implementación A04 en `fix/a04-scheduling-numeric-safety`** | **1289** | BUILD SUCCESS · 0 failures/errors/skipped |
+| **Proyecto III (FS-F12, incluye las de Proyectos I y II)** | **1454** (1430 Surefire + 24 Failsafe) | BUILD SUCCESS · 0 failures/errors/skipped |
 
 > [!NOTE]
 > A04 superó su implementación y Final Diff Audit, pero **su merge hacia `dev` no está
@@ -976,6 +981,9 @@ Maven Build & Test
 GitHub Actions · Ubuntu · Eclipse Temurin 25
 ./mvnw --batch-mode --no-transfer-progress verify
 ```
+
+Además corre el job `Windows compatibility` (Windows · Temurin 25 · `mvnw.cmd verify`),
+que valida el sistema de archivos y sus procesos reales en Windows.
 
 > [!IMPORTANT]
 > Un CI verde confirma las pruebas que realmente se ejecutaron. Las suites de
@@ -1053,7 +1061,7 @@ Fueron retirados del alcance académico vigente.
 
 <div align="center">
 
-## 🎓 Operating System Simulator · Proyectos I y II
+## 🎓 Operating System Simulator · Proyectos I, II y III
 
 **Principios de Sistemas Operativos**
 

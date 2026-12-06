@@ -355,7 +355,8 @@ public final class OperationalFileSystem implements AutoCloseable {
     }
 
     public int regularFile(Actor actor, int cwd, String path, boolean write) throws IOException {
-        synchronized (storage) { return file(actor, cwd, path, write ? 2 : 4).id(); }
+        // A WRITE handle is the editor's: it loads the content too, so it needs r+w.
+        synchronized (storage) { return file(actor, cwd, path, write ? 6 : 4).id(); }
     }
 
     private Fcb file(Actor actor, int cwd, String path, int mask) throws IOException {
@@ -377,15 +378,32 @@ public final class OperationalFileSystem implements AutoCloseable {
      */
     public byte[] readOpened(Actor actor, int fcbId, long offset, int maximum) throws IOException {
         synchronized (storage) {
-            User user = activeActor(actor);
-            var tree = storage.hierarchy();
-            Fcb fcb = tree.resolveAuthorized(0, tree.path(fcbId), NO_FOLLOW_FINAL_LINK, user).resource();
-            if (fcb.id() != fcbId || fcb.type() != Fcb.Type.FILE) throw denied();
-            user.require(fcb, 4);
+            Fcb fcb = openedFile(actor, fcbId, 4);
             if (offset < 0 || offset > fcb.size()) throw new IllegalArgumentException("Offset outside the file");
             int length = (int) Math.min(maximum, fcb.size() - offset);
             return storage.read(fcbId, offset, length);
         }
+    }
+
+    /**
+     * Saves the editor buffer into the FCB its handle bound, never into whatever the original path
+     * names now. Same revalidation as readOpened, with w; one atomic replacement with rollback.
+     */
+    public void writeOpened(Actor actor, int fcbId, byte[] content) throws IOException {
+        synchronized (storage) {
+            openedFile(actor, fcbId, 2);
+            storage.replace(fcbId, content);
+        }
+    }
+
+    /** The open FCB reached again from root through its current path, authorized for mask. */
+    private Fcb openedFile(Actor actor, int fcbId, int mask) throws IOException {
+        User user = activeActor(actor);
+        var tree = storage.hierarchy();
+        Fcb fcb = tree.resolveAuthorized(0, tree.path(fcbId), NO_FOLLOW_FINAL_LINK, user).resource();
+        if (fcb.id() != fcbId || fcb.type() != Fcb.Type.FILE) throw denied();
+        user.require(fcb, mask);
+        return fcb;
     }
 
     /** Root-only detail of one open handle: who opened it and where the file is now. */

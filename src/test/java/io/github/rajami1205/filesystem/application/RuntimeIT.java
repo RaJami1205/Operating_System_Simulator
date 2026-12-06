@@ -181,6 +181,32 @@ class RuntimeIT {
         }
         awaitOwner(owner);
     }
+    @Test void editorSaveIsExclusiveVisibleToOtherClientsAndPersists() throws Exception {
+        Path path=dir.resolve("note.fs");
+        try(var fs=OperationalFileSystem.format(path,geometry,"v",pass,pass)) {
+            var root=fs.authenticate("root",pass);
+            fs.create(root,0,"/n",io.github.rajami1205.filesystem.model.disk.Fcb.Type.FILE);
+        }
+        byte[] text="línea 1\nlínea 2 😀\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        ProcessHandle owner;
+        try(var a=RuntimeClient.mount(path); var b=RuntimeClient.mount(path); var d=Discovery.read(path.toRealPath())) {
+            owner=ProcessHandle.of(d.pid()).orElseThrow();
+            a.login("root",pass);
+            b.login("root",pass);
+            UUID editor=a.openEdit("/n");
+            assertEquals(RuntimeWire.FILE_IN_USE,assertThrows(RuntimeClient.Failure.class,()->b.openRead("/n")).code);
+            a.save(editor,text);
+            a.closeFile(editor);
+            UUID reader=b.openRead("/n");
+            assertArrayEquals(text,b.readRange(reader,0,RuntimeWire.MAX_READ));
+            b.closeFile(reader);
+        }
+        awaitOwner(owner);
+        try(var fs=OperationalFileSystem.mount(path)) {
+            var root=fs.authenticate("root",pass);
+            assertArrayEquals(text,fs.read(root,0,"/n",0,text.length));
+        }
+    }
     @Test void formattedImageSurvivesPublicationFailure() throws Exception {
         Path path=dir.resolve("v.fs");
         Files.createDirectory(Discovery.sidecar(path));

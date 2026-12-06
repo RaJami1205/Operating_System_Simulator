@@ -160,10 +160,11 @@ final class RuntimeServer implements AutoCloseable {
         if(t==EXIT) return true;
         if(state==State.UNAUTHENTICATED) return t==LOGIN;
         if(state==State.READER) return t==READ_RANGE || t==CLOSE;
+        if(state==State.EDITOR) return t==READ_RANGE || t==SAVE || t==CLOSE;
         if(state!=State.COMMAND) return false;
         return t==GET_SESSION || t==SET_CWD || t==SWITCH_IDENTITY
                 || t==GET_PROFILE || t==USERADD || t==GROUPADD || t==PASSWD
-                || t==OPEN_READ || t==FILES_OPEN
+                || t==OPEN_READ || t==OPEN_EDIT || t==FILES_OPEN
                 || resourceOperation(t);
     }
     private static boolean resourceOperation(int type) {
@@ -173,14 +174,14 @@ final class RuntimeServer implements AutoCloseable {
     private static boolean mutation(int type) {
         return type==USERADD || type==GROUPADD || type==PASSWD
                 || type==MKDIR || type==TOUCH || type==REMOVE || type==MOVE
-                || type==LINK || type==CHMOD || type==CHOWN || type==CHGRP;
+                || type==LINK || type==CHMOD || type==CHOWN || type==CHGRP || type==SAVE;
     }
     private static int replyType(int requestType) {
         if(requestType==EXIT || mutation(requestType)) return OK;
         if(requestType==GET_PROFILE) return PROFILE;
         if(requestType==LIST) return LISTING;
         if(requestType==WHEREIS) return MATCHES;
-        if(requestType==OPEN_READ) return OPENED;
+        if(requestType==OPEN_READ || requestType==OPEN_EDIT) return OPENED;
         if(requestType==READ_RANGE) return DATA;
         if(requestType==CLOSE) return OK;
         if(requestType==FILES_OPEN) return OPEN_FILES;
@@ -276,7 +277,8 @@ final class RuntimeServer implements AutoCloseable {
                 return EMPTY;
             } else if(resourceOperation(type)) {
                 return runResourceOperation(s,type,b);
-            } else if(type==OPEN_READ || type==READ_RANGE || type==CLOSE || type==FILES_OPEN) {
+            } else if(type==OPEN_READ || type==OPEN_EDIT || type==READ_RANGE || type==SAVE
+                    || type==CLOSE || type==FILES_OPEN) {
                 return runFileAccess(s,type,b);
             } else end(b);
             if(type==GET_PROFILE) return profile(s);
@@ -360,14 +362,23 @@ final class RuntimeServer implements AutoCloseable {
     /** Runs under the Runtime lock: the handle, the session state and the storage read stay consistent. */
     private byte[] runFileAccess(Session s,int type,ByteBuffer b) throws IOException {
         switch(type) {
-            case OPEN_READ -> {
+            case OPEN_READ, OPEN_EDIT -> {
                 String path=text(b,MAX_PATH);
                 end(b);
-                var handle=acquire(s,path,false);
-                s.state=State.READER;
+                boolean edit=type==OPEN_EDIT;
+                var handle=acquire(s,path,edit);
+                s.state=edit ? State.EDITOR : State.READER;
                 var reply=ByteBuffer.allocate(16);
                 uuid(reply,handle.id());
                 return reply.array();
+            }
+            case SAVE -> {
+                var handle=lookup(s,uuid(b));
+                if(!handle.write()) throw new SecurityException();
+                byte[] content=new byte[b.remaining()];
+                b.get(content);
+                fs.writeOpened(s.actor,handle.fcb(),content);
+                return EMPTY;
             }
             case READ_RANGE -> {
                 var handle=lookup(s,uuid(b));

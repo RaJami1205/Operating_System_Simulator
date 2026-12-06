@@ -1,7 +1,9 @@
 package io.github.rajami1205.filesystem.presentation;
 
 import io.github.rajami1205.filesystem.application.RuntimeClient;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -100,6 +102,8 @@ final class Shell {
                         Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::cat),
                 new Command("less", "less path", "Lee un archivo por páginas (flechas, PgUp/PgDn, Home/End, q)",
                         Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::less),
+                new Command("note", "note path", "Edita un archivo existente (Ctrl+X: S guarda, N descarta, Esc sigue)",
+                        Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::note),
                 new Command("viewFilesOpen", "viewFilesOpen", "Muestra los archivos abiertos (detalle solo root)",
                         Availability.MOUNTED, 0, 0, Set.of(), Set.of(), this::viewFilesOpen));
     }
@@ -525,6 +529,50 @@ final class Shell {
             new Pager(terminal, sanitize(path), source, this::ask).run();
         } finally {
             client.closeFile(handle);
+        }
+    }
+
+    private void note(CommandLine.Arguments arguments) throws IOException {
+        String path = arguments.positional().getFirst();
+        UUID handle = client.openEdit(path);
+        boolean connected = true;
+        try {
+            byte[] content = load(handle);
+            if (content == null) {
+                printError("el archivo supera 1 MiB, el máximo del editor");
+                return;
+            }
+            String text = new String(content, StandardCharsets.UTF_8);
+            Editor.Store store = bytes -> client.save(handle, bytes);
+            Editor.Result result = new Editor(terminal, sanitize(path), text, store, this::ask).run();
+            switch (result) {
+                case SAVED -> printSuccess("Guardado: " + sanitize(path));
+                case DISCARDED -> print("Cambios descartados; el archivo no cambió.");
+                case UNCHANGED -> print("Sin cambios.");
+            }
+        } catch (IOException e) {
+            // After a lost connection there is no handle to close; the Runtime already released it.
+            connected = e instanceof RuntimeClient.Failure;
+            throw e;
+        } finally {
+            if (connected) {
+                client.closeFile(handle);
+            }
+        }
+    }
+
+    /** The whole file through the WRITE handle, or null when it exceeds the editor limit. */
+    private byte[] load(UUID handle) throws IOException {
+        var content = new ByteArrayOutputStream();
+        while (true) {
+            byte[] chunk = client.readRange(handle, content.size(), READ_CHUNK);
+            content.write(chunk);
+            if (content.size() > Editor.MAX_BYTES) {
+                return null;
+            }
+            if (chunk.length < READ_CHUNK) {
+                return content.toByteArray();
+            }
         }
     }
 

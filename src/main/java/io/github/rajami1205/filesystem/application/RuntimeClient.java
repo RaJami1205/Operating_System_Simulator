@@ -541,6 +541,20 @@ public final class RuntimeClient implements AutoCloseable {
         return data;
     }
 
+    /** Opens an existing regular file with the exclusive WRITE handle (r+w); the session enters EDITOR. */
+    public UUID openEdit(String path) throws IOException {
+        return uuid(ByteBuffer.wrap(request(OPEN_EDIT,pathPayload(path),OPENED)));
+    }
+
+    /** Replaces the whole content of the file the handle bound. A lost response has an unknown outcome. */
+    public void save(UUID handle,byte[] content) throws IOException {
+        if(content.length>MAX_EDIT) throw new IllegalArgumentException("The editor content exceeds 1 MiB");
+        var b=ByteBuffer.allocate(16+content.length);
+        uuid(b,handle);
+        b.put(content);
+        mutate(SAVE,b.array());
+    }
+
     /** Releases the handle; the session returns to COMMAND. */
     public void closeFile(UUID handle) throws IOException {
         var b=ByteBuffer.allocate(16);

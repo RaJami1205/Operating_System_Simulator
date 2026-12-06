@@ -51,8 +51,9 @@ public final class AllocationBitmap {
     public record Reservation(AllocationBitmap bitmap, List<Integer> blocks) {}
 
     public Reservation allocate(int count) {
-        if (count < 0 || count > geometry.allocatableBlocks())
-            throw new IllegalArgumentException("Invalid allocation size");
+        if (count < 0) throw new IllegalArgumentException("Invalid allocation size");
+        // More blocks than the whole dynamic area is still a capacity shortage, not a malformed request.
+        if (count > geometry.allocatableBlocks()) throw new CapacityExceeded("Allocation exceeds the disk");
         if (count == 0) return new Reservation(this, List.of());
         List<Integer> selected = new ArrayList<>();
         byte[] candidate = bytes.clone();

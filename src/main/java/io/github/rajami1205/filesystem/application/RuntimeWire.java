@@ -24,6 +24,9 @@ final class RuntimeWire {
     // FS-F10: read handles and the Open File Table view.
     static final int OPEN_READ=33, OPENED=34, READ_RANGE=35, DATA=36, CLOSE=37, FILES_OPEN=38, OPEN_FILES=39;
     static final int MAX_READ=64*1024;
+    // FS-F11: note opens a WRITE handle (reply OPENED) and saves the whole buffer at once.
+    static final int OPEN_EDIT=40, SAVE=41;
+    static final int MAX_EDIT=1024*1024;
     static final int MAX_NAME=32, MAX_FULL_NAME=128, MAX_VOLUME=64, MAX_PATH=4096, MAX_PASSWORD=512;
     static final int AUTH_FAILED=1, ACCESS_DENIED=2, INVALID_PROTOCOL=3, INVALID_REQUEST=4,
             CONNECTION_LIMIT=5, FILE_IN_USE=6, RUNTIME_UNAVAILABLE=7, RUNTIME_STOPPING=8,
@@ -88,7 +91,9 @@ final class RuntimeWire {
             case CHMOD -> n >= 3 && n <= 4099;
             // u8 flags, user or group name, path
             case CHOWN, CHGRP -> n >= 5 && n <= 1+34+4098;
-            case OPEN_READ -> n >= 2 && n <= 4098;
+            case OPEN_READ, OPEN_EDIT -> n >= 2 && n <= 4098;
+            // handle UUID, then the whole UTF-8 content
+            case SAVE -> n >= 16 && n <= 16 + MAX_EDIT;
             // handle UUID
             case OPENED, CLOSE -> n == 16;
             // handle UUID, offset i64, length i32

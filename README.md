@@ -592,8 +592,9 @@ conectadas al mismo disco. Es una aplicación **independiente** del simulador Ja
 | FS-F07 | ✅ integrado (PR #90) | `format` `help` `clear` `exit` `whoami` `pwd` `cd` `su` `passwd` `useradd` `groupadd` |
 | FS-F08 | ✅ integrado (PR #91) | `mkdir` `touch` `ls` `rm` `mv` `whereis` |
 | FS-F09 | ✅ integrado (PR #92) | `ln` `chmod` `chown` `chgrp` |
-| FS-F10 | 🔄 en rama `feature/fs-file-access` | `cat` `less` `viewFilesOpen` |
-| FS-F11–F12 | ⏳ pendiente | `note` `infoFS` `viewFCB` `inspectFS` |
+| FS-F10 | ✅ terminado (rama `feature/fs-file-access`) | `cat` `less` `viewFilesOpen` |
+| FS-F11 | 🔄 en rama `feature/fs-text-editor` | `note` |
+| FS-F12 | ⏳ pendiente | `infoFS` `viewFCB` `inspectFS` |
 
 ## Generar la distribución
 
@@ -719,7 +720,7 @@ y `help <comando>` muestra su sintaxis.
 Cómo se comportan los links:
 
 - `ls` muestra el link mismo con su destino: `l  ... atajo -> a.txt`.
-- `chmod`, `cat` y `less` (y en el futuro `note`) **siguen** el link y actúan sobre el archivo destino.
+- `chmod`, `cat`, `less` y `note` **siguen** el link y actúan sobre el archivo destino.
 - `rm`, `mv`, `chown`, `chgrp` y `whereis` actúan sobre el **link**; borrar un link nunca borra el destino.
 - `cd` a un link es "tipo inválido": los links solo apuntan a archivos, nunca a directorios.
 - Si el destino se borra o renombra, el link queda **colgante** ("el link apunta a un recurso que
@@ -739,7 +740,7 @@ Cómo se comportan los links:
 Cómo funcionan:
 
 - Varias terminales pueden leer el mismo archivo a la vez (varios `READ`). Una escritura
-  (`WRITE`, la usará `note` en FS-F11) excluye a todos: se rechaza de inmediato con *el recurso
+  (`WRITE`, la de `note`) excluye a todos: se rechaza de inmediato con *el recurso
   está abierto por una sesión*, sin esperar.
 - Mientras un archivo está abierto, `rm` lo rechaza (incluso para root); `mv` sí funciona y
   el lector sigue leyendo el mismo archivo con su nombre nuevo.
@@ -752,8 +753,48 @@ Cómo funcionan:
 - Si la terminal se cierra o se cae con un archivo abierto, el runtime libera su handle.
 - En la consola de un IDE (terminal básica) `less` funciona por líneas: Enter avanza una página
   y `q` + Enter sale.
-- Hasta FS-F11 (`note`) no hay comando para escribir contenido: `touch` crea archivos vacíos,
-  así que `cat` muestra *(archivo vacío)*. Las pruebas automáticas usan archivos con contenido.
+
+### Editor de texto (FS-F11)
+
+| Comando | Quién | Qué hace | Ejemplos |
+|---|---|---|---|
+| `note ruta` | r **y** w en el archivo, x en la ruta | Edita un archivo **existente** como texto UTF-8 (hasta 1 MiB). No crea archivos: primero `touch` | `note notas.txt`, `note docs/atajo` |
+
+Teclas (terminal real):
+
+| Tecla | Acción |
+|---|---|
+| letras, acentos, emoji | Insertan texto en el cursor |
+| `Enter` | Nueva línea |
+| `Backspace` / `Supr` | Borra antes / en el cursor (al inicio o al final de una línea, une líneas) |
+| `←` `→` `↑` `↓` | Mueven el cursor |
+| `Home` / `End` | Inicio / fin de la línea |
+| `PgUp` / `PgDn` | Una pantalla arriba / abajo |
+| `Tab` | Inserta 4 espacios |
+| `Ctrl+X` | Salir. Sin cambios sale directo; con cambios pregunta: `S` guarda, `N` descarta, `Esc` sigue editando |
+
+Cómo funciona:
+
+- El texto se edita **solo en la memoria de esa terminal**; nada se escribe en el disco hasta
+  `Ctrl+X` → `S`, que reemplaza el archivo completo en una sola operación atómica (reutiliza
+  sus bloques, pide más si crece y libera los que sobran).
+- Mientras `note` está abierto, el archivo tiene un handle `WRITE` exclusivo: ningún `cat`,
+  `less` ni otro `note` puede abrirlo (*el recurso está abierto por una sesión*) y `rm` lo
+  rechaza. `viewFilesOpen` lo muestra con modo `WRITE`.
+- El guardado va al **mismo archivo** que se abrió: si alguien lo mueve con `mv` o re-apunta
+  el link usado para abrirlo, se sigue guardando en el original. Al guardar se vuelven a
+  revisar los permisos (w) sobre su ruta actual.
+- Si el guardado falla (sin espacio, permiso quitado, error de disco revertido) el archivo
+  **no cambia**, la barra lo explica y el texto sigue en el editor: se puede reintentar,
+  seguir editando o descartar. Si se pierde la conexión al guardar, el resultado es
+  *desconocido*: se avisa y no se reintenta solo.
+- Ctrl+C no sale (la barra recuerda usar Ctrl+X). Si la terminal se cierra con el editor
+  abierto, los cambios sin guardar se pierden y el runtime libera el handle.
+- Los caracteres de control del archivo se muestran como `?`, pero se guardan sin cambios si
+  no se editan. Las líneas largas no se parten: la vista se desplaza a lo ancho.
+- En la consola de un IDE (terminal básica) no hay teclas especiales: `note` muestra el
+  contenido y lo que se escriba **reemplaza todo el archivo**; una línea con solo `:x`
+  termina y luego `S` guarda, `N` descarta o Enter sigue escribiendo.
 
 Reglas generales:
 
@@ -790,7 +831,7 @@ comparte). Al hacer `exit` en la última, el runtime guarda, borra ese archivo y
 **Automático** (desde la raíz del repositorio):
 
 ```powershell
-.\mvnw.cmd "-Dtest=OperationalFileSystemTest,RuntimeServerTest,CommandLineTest,PagerTest" test   # unitarias del FS
+.\mvnw.cmd "-Dtest=OperationalFileSystemTest,RuntimeServerTest,CommandLineTest,PagerTest,EditorTest" test   # unitarias del FS
 .\mvnw.cmd --batch-mode --no-transfer-progress "-Dit.test=RuntimeIT" verify            # JVMs reales
 .\mvnw.cmd --batch-mode --no-transfer-progress verify                                  # suite completa
 ```
@@ -814,7 +855,12 @@ comparte). Al hacer `exit` en la última, el runtime guarda, borra ese archivo y
 15. A (root): `viewFilesOpen` → `Archivos abiertos: 1  (handles: 1)` y la fila de ana con `READ`. `rm /user/ana/nota.txt` → *el recurso está abierto por una sesión*.
 16. Terminal C: `java myFileSystem prueba.fs` como `beto` → `less /user/ana/nota.txt` (dos lectores a la vez). A: `viewFilesOpen` → `1 (handles: 2)`.
 17. `q` en B y en C. C (beto): `viewFilesOpen` muestra solo los totales. A: `viewFilesOpen` → `0 (handles: 0)` y `rm /user/ana/nota.txt` funciona.
-18. `exit` en todas → `prueba.fs.runtime` desaparece. Volver a montar y `ls -R /user/ana`: todo persiste.
+18. B (ana): `note carta.txt` → *no existe* (`note` no crea). `touch carta.txt` → `note carta.txt` → escribir `hola`, Enter, `ñandú 😀` → `Ctrl+X` → la barra pregunta → `S` → *Guardado*. `cat carta.txt` muestra las dos líneas.
+19. B: `note carta.txt` (queda abierto). A (root): `cat /user/ana/carta.txt` → *el recurso está abierto por una sesión*; `viewFilesOpen` → la fila de ana con `WRITE`; `rm /user/ana/carta.txt` → rechazado.
+20. B: escribir algo → `Ctrl+X` → `Esc` (sigue editando) → `Ctrl+X` → `N` → *Cambios descartados*. `cat carta.txt` sin cambios. `note carta.txt` → `Ctrl+X` sin tocar nada → *Sin cambios*.
+21. B: `note carta.txt` y escribir algo. A (root): `chmod 40 /user/ana/carta.txt`. B: `Ctrl+X` → `S` → la barra dice *No se guardó: acceso denegado* y el texto sigue ahí. A: `chmod 60 /user/ana/carta.txt`. B: `Ctrl+X` → `S` → *Guardado*.
+22. B: `note carta.txt`, escribir algo y **cerrar la ventana** de B. A: `viewFilesOpen` → `0 (handles: 0)` en unos segundos; `cat /user/ana/carta.txt` muestra lo último guardado.
+23. `exit` en todas → `prueba.fs.runtime` desaparece. Volver a montar, `ls -R /user/ana` y `cat /user/ana/carta.txt`: todo persiste.
 
 ---
 

@@ -556,6 +556,95 @@ class RuntimeServerTest {
         }
     }
 
+    // ---- FS-F11 editor -------------------------------------------------------------------
+
+    static byte[] saveRequest(UUID handle,byte[] content) {
+        var b=ByteBuffer.allocate(16+content.length);
+        uuid(b,handle);
+        return b.put(content).array();
+    }
+    static byte[] utf8(String text) { return text.getBytes(java.nio.charset.StandardCharsets.UTF_8); }
+
+    @Test void editorHandleIsExclusiveSavesTheBoundFileAndKeepsItOnRefusal() throws Exception {
+        try(var fs=create()) {
+            var root=fs.authenticate("root",pass);
+            int home=fs.createUser(root,"alice","Alice",null,pass,pass).home();
+            fs.createUser(root,"bob","Bob",null,pass,pass);
+            var alice=fs.authenticate("alice",pass);
+            fs.create(alice,home,"note.txt",Fcb.Type.FILE);
+            fs.create(alice,home,"other",Fcb.Type.FILE);
+            fs.makeDirectories(alice,home,List.of("dir"));
+            fs.link(alice,home,"note.txt","ln");
+            fs.changeMode(alice,home,075,".");
+        }
+        try(var fs=OperationalFileSystem.mount(path()); var server=new RuntimeServer(fs,UUID.randomUUID())) {
+            server.publish();
+            var a=session(server,"alice");
+            var a2=session(server,"alice");
+            var r=session(server,"root");
+            var b=session(server,"bob");
+            try {
+                // note follows the final link and takes the exclusive WRITE handle.
+                UUID he=uuid(ByteBuffer.wrap(server.execute(a,OPEN_EDIT,texts("ln"))));
+                assertEquals(RuntimeServer.State.EDITOR,a.state);
+                assertEquals(FILE_IN_USE,errorCode(server,a2,OPEN_READ,bytes(texts("note.txt"))));
+                assertEquals(FILE_IN_USE,errorCode(server,a2,OPEN_EDIT,bytes(texts("/user/alice/note.txt"))));
+                assertThrows(Protocol.class,()->server.execute(a,LIST,ByteBuffer.wrap(flagged(0,"."))));
+
+                assertEquals(0,errorCode(server,a,SAVE,saveRequest(he,utf8("hola\n"))));
+                assertArrayEquals(utf8("hola\n"),range(server,a,he,0,MAX_READ));
+
+                // The handle binds the FCB: a move or a re-pointed link never retargets the save.
+                assertEquals(0,errorCode(server,r,MOVE,bytes(texts("/user/alice/note.txt","/user/alice/moved.txt"))));
+                assertEquals(0,errorCode(server,r,REMOVE,flagged(0,"/user/alice/ln")));
+                assertEquals(0,errorCode(server,r,LINK,bytes(texts("other","/user/alice/ln"))));
+                assertEquals(0,errorCode(server,a,SAVE,saveRequest(he,utf8("dos ñ"))));
+                assertArrayEquals(utf8("dos ñ"),range(server,a,he,0,MAX_READ));
+
+                // Refused saves change nothing and keep the editor open with its handle.
+                assertEquals(NO_SPACE,errorCode(server,a,SAVE,saveRequest(he,new byte[MAX_EDIT])));
+                fs.changeMode(r.actor,0,040,"/user/alice/moved.txt");
+                assertEquals(ACCESS_DENIED,errorCode(server,a,SAVE,saveRequest(he,utf8("x"))));
+                assertEquals(RuntimeServer.State.EDITOR,a.state);
+                assertEquals(1,server.snapshot().handles());
+                assertArrayEquals(utf8("dos ñ"),range(server,a,he,0,MAX_READ));
+                fs.changeMode(r.actor,0,064,"/user/alice/moved.txt");
+                assertThrows(Protocol.class,()->errorCode(server,a2,SAVE,saveRequest(he,utf8("x"))),
+                        "a session outside EDITOR cannot save");
+
+                assertEquals(0,errorCode(server,a,CLOSE,handleBytes(he)));
+                assertEquals(RuntimeServer.State.COMMAND,a.state);
+                UUID hr=opened(server,a2,"moved.txt");
+                assertArrayEquals(utf8("dos ñ"),range(server,a2,hr,0,MAX_READ));
+                assertThrows(Protocol.class,()->server.execute(a2,SAVE,ByteBuffer.wrap(saveRequest(hr,utf8("x")))));
+                assertEquals(0,errorCode(server,a2,CLOSE,handleBytes(hr)));
+                UUID untouched=opened(server,r,"/user/alice/other");
+                assertEquals(0,range(server,r,untouched,0,MAX_READ).length);
+                assertEquals(0,errorCode(server,r,CLOSE,handleBytes(untouched)));
+
+                // Editing needs r+w; it never creates a missing file.
+                assertEquals(ACCESS_DENIED,errorCode(server,b,OPEN_EDIT,bytes(texts("/user/alice/moved.txt"))));
+                assertEquals(NOT_FOUND,errorCode(server,a2,OPEN_EDIT,bytes(texts("none"))));
+                assertEquals(INVALID_TYPE,errorCode(server,a2,OPEN_EDIT,bytes(texts("dir"))));
+                assertEquals(RuntimeServer.State.COMMAND,a2.state);
+
+                // Disconnecting the editor releases its handle; unsaved edits never existed on the server.
+                uuid(ByteBuffer.wrap(server.execute(a2,OPEN_EDIT,texts("moved.txt"))));
+                assertEquals(1,server.snapshot().handles());
+                server.disconnect(a2);
+                assertEquals(0,server.snapshot().handles());
+            } finally {
+                server.disconnect(a);
+                server.disconnect(a2);
+                server.disconnect(r);
+                server.disconnect(b);
+            }
+        }
+        RuntimeWire.size(SAVE,16+MAX_EDIT);
+        assertThrows(Protocol.class,()->RuntimeWire.size(SAVE,16+MAX_EDIT+1));
+        assertThrows(Protocol.class,()->RuntimeWire.size(SAVE,15));
+    }
+
     @Test void openFilesGoldenBytesAndBounds() throws Exception {
         var session=new UUID(0x0102030405060708L,0x090a0b0c0d0e0f10L);
         var view=new RuntimeClient.OpenFiles(1,2,List.of(new RuntimeClient.OpenFile(session,false,"ana","/f",5)));

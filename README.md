@@ -590,8 +590,9 @@ conectadas al mismo disco. Es una aplicación **independiente** del simulador Ja
 |---|---|---|
 | FS-F01–F06 | ✅ integrado | base: disco, asignación, directorios, seguridad, runtime |
 | FS-F07 | ✅ integrado (PR #90) | `format` `help` `clear` `exit` `whoami` `pwd` `cd` `su` `passwd` `useradd` `groupadd` |
-| FS-F08 | 🔄 en rama `feature/fs-resource-operations` | `mkdir` `touch` `ls` `rm` `mv` `whereis` |
-| FS-F09–F12 | ⏳ pendiente | `ln` `chmod` `chown` `chgrp` `cat` `less` `note` `viewFilesOpen` `infoFS` `viewFCB` `inspectFS` |
+| FS-F08 | ✅ integrado (PR #91) | `mkdir` `touch` `ls` `rm` `mv` `whereis` |
+| FS-F09 | 🔄 en rama `feature/fs-links-permissions` | `ln` `chmod` `chown` `chgrp` |
+| FS-F10–F12 | ⏳ pendiente | `cat` `less` `note` `viewFilesOpen` `infoFS` `viewFCB` `inspectFS` |
 
 ## Generar la distribución
 
@@ -705,6 +706,27 @@ y `help <comando>` muestra su sintaxis.
 | `mv origen destino` | w+x en ambos padres | Renombra o mueve; **nunca sobrescribe**. Si el destino es un directorio, entra con su nombre | `mv a.txt b.txt`, `mv b.txt docs`, `mv docs /user/ana/old` |
 | `whereis nombre [ruta]` | r+x | Busca un nombre exacto desde la ruta (o el directorio actual) | `whereis a.txt`, `whereis a.txt /` |
 
+### Links y permisos (FS-F09)
+
+| Comando | Quién | Qué hace | Ejemplos |
+|---|---|---|---|
+| `ln destino link` | w+x en el directorio del link, r en el destino | Crea un link simbólico a un **archivo**. Un destino relativo se interpreta **desde el directorio del link** | `ln a.txt atajo`, `ln /user/ana/docs/a.txt docs/ref` |
+| `chmod modo ruta` | dueño o root | Cambia permisos: exactamente 2 dígitos octales (dueño, grupo). Sigue links | `chmod 75 docs`, `chmod 64 notas.txt`, `chmod 70 .` |
+| `chown [-R] usuario ruta` | solo root | Cambia el dueño (no el grupo). No sigue links; `-R` incluye todo el subárbol | `chown beto a.txt`, `chown -R ana /user/ana/docs` |
+| `chgrp [-R] grupo ruta` | root, o el dueño hacia uno de sus grupos | Cambia el grupo. No sigue links; con `-R` el dueño debe serlo de todo | `chgrp dev a.txt`, `chgrp -R users docs` |
+
+Cómo se comportan los links:
+
+- `ls` muestra el link mismo con su destino: `l  ... atajo -> a.txt`.
+- `chmod` (y en el futuro `cat`, `less`, `note`) **siguen** el link y actúan sobre el archivo destino.
+- `rm`, `mv`, `chown`, `chgrp` y `whereis` actúan sobre el **link**; borrar un link nunca borra el destino.
+- `cd` a un link es "tipo inválido": los links solo apuntan a archivos, nunca a directorios.
+- Si el destino se borra o renombra, el link queda **colgante** ("el link apunta a un recurso que
+  ya no existe") pero se puede listar, mover y borrar. Más de 40 links encadenados o un ciclo
+  dan "demasiados links encadenados".
+- Al seguir un link se revisan los permisos de **quien lo usa** sobre toda la ruta del destino;
+  el modo `77` del link es solo informativo.
+
 Reglas generales:
 
 - **Rutas**: absolutas desde `/` o relativas al directorio actual; `.` y `..` permitidos.
@@ -713,8 +735,12 @@ Reglas generales:
   (`^[a-z_][a-z0-9_-]{0,31}$`). El nombre completo sí admite mayúsculas, espacios y Unicode.
 - **Permisos**: dos dígitos octales, dueño y grupo (r=4, w=2, x=1). `70` = `rwx---`.
   Si eres el dueño se usa el primer dígito, si no, el del grupo; root no tiene restricciones
-  de permisos. Por defecto: directorios y HOMEs `70`, archivos `60`, `/` y `/user` `75`.
+  de permisos. Por defecto: directorios y HOMEs `70`, archivos `60`, `/` y `/user` `75`,
+  links `77`. Los grupos de un usuario normal son su grupo primario y `users`.
 - **Protegidos**: `/`, `/root`, `/user` y los HOMEs no se pueden borrar, mover ni renombrar.
+  Su dueño no se puede cambiar; el grupo de `/`, `/root` y `/user` tampoco (el de un HOME sí).
+  Sus permisos sí se pueden cambiar con `chmod`.
+- `chmod`, `chown` y `chgrp` no cambian la fecha de modificación (solo cambian metadatos).
 - `rm` rechaza recursos abiertos por cualquier terminal y directorios que sean el directorio
   actual de alguna sesión. Todas las operaciones son atómicas: si fallan, no cambia nada.
 
@@ -750,7 +776,12 @@ comparte). Al hacer `exit` en la última, el runtime guarda, borra ese archivo y
 5. B: `touch a1.txt` `touch a2.txt` `touch b.txt` → `rm "a?.txt"` → queda solo `b.txt`.
 6. B: `mkdir p p/q` → `cd p/q`. A: `mv /user/ana/p /user/ana/r`. B: `pwd` → `/user/ana/r/q`.
 7. B: `whereis a.txt /` → encuentra `/user/ana/docs/a.txt` y avisa de los subárboles sin acceso.
-8. `exit` en ambas → `prueba.fs.runtime` desaparece. Volver a montar y `ls -R /user/ana`: todo persiste.
+8. B (ana): `cd /user/ana/docs` → `ln a.txt atajo` → `ls` muestra `atajo -> a.txt`. `ln docs/a.txt otro` → *no existe* (relativo al directorio del link).
+9. B (ana): `chmod 75 /user/ana` → `chmod 75 /user/ana/docs` → `chmod 64 atajo` → `ls` muestra `a.txt` con `rw-r-- 64` y el link sigue en `77`.
+10. A: `su beto` → `ln /user/ana/docs/a.txt /user/beto/ref` funciona (r por el grupo `users`). `chmod 60 /user/ana/docs/a.txt` → *acceso denegado* (no es el dueño).
+11. A: `su` (root) → `groupadd dev` → `chgrp dev /user/ana` funciona; `chgrp dev /user` → *recurso protegido*; `chown -R beto /user/ana` → *recurso protegido*; `chown beto /user/ana/docs/atajo` cambia solo el link.
+12. B (ana): `rm a.txt` → `ls` sigue mostrando `atajo`; `chmod 60 atajo` → *el link apunta a un recurso que ya no existe*.
+13. `exit` en ambas → `prueba.fs.runtime` desaparece. Volver a montar y `ls -R /user/ana`: todo persiste.
 
 ---
 

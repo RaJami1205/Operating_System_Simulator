@@ -7,6 +7,7 @@ import io.github.rajami1205.filesystem.model.identity.Identity;
 import io.github.rajami1205.filesystem.model.identity.Identity.Group;
 import io.github.rajami1205.filesystem.model.identity.Identity.User;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.*;
@@ -346,8 +347,9 @@ public final class OperationalFileSystem implements AutoCloseable {
         synchronized (storage) {
             User user = activeActor(actor);
             Fcb target = storage.hierarchy().resolveAuthorized(cwd, path, FOLLOW_FINAL_LINK, user).resource();
-            user.require(target, 1);
+            // A file (or a link to one) is the wrong type, whatever its permission bits say.
             if (target.type() != Fcb.Type.DIRECTORY) throw new DirectoryHierarchy.InvalidType();
+            user.require(target, 1);
             return target.id();
         }
     }
@@ -411,8 +413,8 @@ public final class OperationalFileSystem implements AutoCloseable {
         public static final InUse NONE = new InUse(Set.of(), Set.of());
     }
 
-    /** One listed resource. depth 0 is a direct child of the listed directory. */
-    public record Listed(int depth, String name, Fcb fcb, String owner, String group, boolean denied) {}
+    /** One listed resource. depth 0 is a direct child of the listed directory; target is empty unless a link. */
+    public record Listed(int depth, String name, Fcb fcb, String owner, String group, boolean denied, String target) {}
 
     /** Absolute paths of exact-name matches, plus how many subtrees were skipped for lack of access. */
     public record Search(List<String> paths, int skipped) {}
@@ -457,17 +459,17 @@ public final class OperationalFileSystem implements AutoCloseable {
     /**
      * Lists a directory (r+x) in order directories, files, links, then name. Recursive listing is
      * a preorder walk that descends only into directories with r+x and marks the others as denied.
-     * A non-directory path lists only itself, named as given.
+     * A non-directory path lists only itself, named as given; a final link is listed, not followed.
      */
     public List<Listed> listing(Actor actor, int cwd, String path, boolean recursive) throws IOException {
         synchronized (storage) {
             Caller caller = caller(actor);
             User user = caller.user();
             var tree = storage.hierarchy();
-            Fcb target = tree.resolveAuthorized(cwd, path, FOLLOW_FINAL_LINK, user).resource();
+            Fcb target = tree.resolveAuthorized(cwd, path, NO_FOLLOW_FINAL_LINK, user).resource();
             var result = new ArrayList<Listed>();
             if (target.type() != Fcb.Type.DIRECTORY) {
-                result.add(listed(caller, 0, path, target, false));
+                result.add(listed(caller, tree, 0, path, target, false));
                 return result;
             }
             user.require(target, 5);
@@ -478,17 +480,19 @@ public final class OperationalFileSystem implements AutoCloseable {
                 boolean directory = item.fcb().type() == Fcb.Type.DIRECTORY;
                 boolean descend = recursive && directory && permits(user, item.fcb(), 5);
                 boolean denied = recursive && directory && !descend;
-                result.add(denied ? listed(caller, item.depth(), item.name(), item.fcb(), true) : item);
+                result.add(denied ? listed(caller, tree, item.depth(), item.name(), item.fcb(), true) : item);
                 if (descend) pushChildren(pending, caller, tree, item.fcb().id(), item.depth() + 1);
             }
             return result;
         }
     }
 
-    private static Listed listed(Caller caller, int depth, String name, Fcb fcb, boolean denied) {
+    private static Listed listed(Caller caller, DirectoryHierarchy tree, int depth, String name, Fcb fcb,
+                                 boolean denied) {
         String owner = caller.identities().users[fcb.owner()].name();
         String group = caller.identities().groups[fcb.group()].name();
-        return new Listed(depth, name, fcb, owner, group, denied);
+        String target = fcb.type() == Fcb.Type.SYMBOLIC_LINK ? tree.linkTarget(fcb.id()) : "";
+        return new Listed(depth, name, fcb, owner, group, denied, target);
     }
 
     private static int typeOrder(Fcb fcb) {
@@ -503,7 +507,7 @@ public final class OperationalFileSystem implements AutoCloseable {
                                      int directory, int depth) {
         var children = new ArrayList<Listed>();
         for (DirectoryEntry entry : tree.entries(directory)) {
-            children.add(listed(caller, depth, entry.name(), tree.active(entry.child()), false));
+            children.add(listed(caller, tree, depth, entry.name(), tree.active(entry.child()), false));
         }
         children.sort(Comparator.comparingInt((Listed item) -> typeOrder(item.fcb())).thenComparing(Listed::name));
         // The stack pops the first sorted child first.
@@ -644,10 +648,13 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
-    /** Returns the resource a destination names, or null when only its final component is missing. */
+    /**
+     * Returns the resource a destination names, or null when only its final component is missing.
+     * A destination link is the existing resource itself, even when dangling.
+     */
     private static Fcb existingDestination(DirectoryHierarchy tree, User user, int cwd, String destination) {
         try {
-            return tree.resolveAuthorized(cwd, destination, FOLLOW_FINAL_LINK, user).resource();
+            return tree.resolveAuthorized(cwd, destination, NO_FOLLOW_FINAL_LINK, user).resource();
         } catch (DirectoryHierarchy.MissingEntry missing) {
             // Rethrows when an intermediate component is the one missing.
             tree.resolveAuthorized(cwd, destination, RESOLVE_PARENT, user);
@@ -681,6 +688,131 @@ public final class OperationalFileSystem implements AutoCloseable {
             Collections.sort(matches);
             return new Search(matches, skipped);
         }
+    }
+
+    // ---- FS-F09 links and permissions ----------------------------------------------------
+
+    /**
+     * Creates a symbolic link that stores target exactly as given. A relative target is resolved
+     * from the link's own directory. At creation it must name a regular file the caller can read.
+     */
+    public void link(Actor actor, int cwd, String target, String linkPath) throws IOException {
+        if (target.endsWith("/")) throw new DirectoryHierarchy.InvalidType();
+        synchronized (storage) {
+            User user = activeActor(actor);
+            var tree = storage.hierarchy();
+            var parent = tree.resolveAuthorized(cwd, linkPath, RESOLVE_PARENT, user);
+            int parentId = parent.resource().id();
+            user.require(parent.resource(), 3);
+            Fcb destination = tree.resolveAuthorized(parentId, target, FOLLOW_FINAL_LINK, user).resource();
+            if (destination.type() != Fcb.Type.FILE) throw new DirectoryHierarchy.InvalidType();
+            user.require(destination, 4);
+            byte[] content = target.getBytes(StandardCharsets.UTF_8);
+            try (var tx = storage.begin()) {
+                storage.prepareChild(tx, tree, parentId, parent.finalName(), Fcb.Type.SYMBOLIC_LINK, 077,
+                        user.uid(), user.gid(), content, storage.now());
+                tx.commit();
+            }
+        }
+    }
+
+    /** Sets the two-digit mode of the resource a path names, following a final link. Root or owner. */
+    public void changeMode(Actor actor, int cwd, int mode, String path) throws IOException {
+        if (mode < 0 || mode > 077) throw new IllegalArgumentException("Invalid mode");
+        synchronized (storage) {
+            User user = activeActor(actor);
+            var tree = storage.hierarchy();
+            Fcb target = tree.resolveAuthorized(cwd, path, FOLLOW_FINAL_LINK, user).resource();
+            if (user.uid() != 0 && target.owner() != user.uid()) throw denied();
+            commitAttributes(List.of(withAttributes(target, mode, target.owner(), target.group())));
+        }
+    }
+
+    /**
+     * Root-only owner change; a link is changed itself, never followed. With recursive every
+     * resource below a directory changes too. Any protected resource rejects the whole operation.
+     */
+    public void changeOwner(Actor actor, int cwd, String username, String path, boolean recursive)
+            throws IOException {
+        synchronized (storage) {
+            Caller caller = caller(actor);
+            User user = caller.user();
+            if (user.uid() != 0) throw denied();
+            User owner = userNamed(caller.identities(), username);
+            var tree = storage.hierarchy();
+            var protectedIds = protectedIds(caller.identities());
+            var updated = new ArrayList<Fcb>();
+            for (Fcb fcb : affected(tree, user, cwd, path, recursive)) {
+                if (protectedIds.contains(fcb.id())) throw new ProtectedResource();
+                updated.add(withAttributes(fcb, fcb.mode(), owner.uid(), fcb.group()));
+            }
+            commitAttributes(updated);
+        }
+    }
+
+    /**
+     * Group change by root, or by the owner of every affected resource to one of the owner's own
+     * groups (primary or users). Links are not followed. Only /, /root and /user keep a fixed group.
+     */
+    public void changeGroup(Actor actor, int cwd, String groupName, String path, boolean recursive)
+            throws IOException {
+        synchronized (storage) {
+            Caller caller = caller(actor);
+            User user = caller.user();
+            Group group = groupNamed(caller.identities(), groupName);
+            boolean root = user.uid() == 0;
+            if (!root && group.gid() != user.gid() && group.gid() != 1) throw denied();
+            var tree = storage.hierarchy();
+            var updated = new ArrayList<Fcb>();
+            for (Fcb fcb : affected(tree, user, cwd, path, recursive)) {
+                if (!root && fcb.owner() != user.uid()) throw denied();
+                if (fcb.id() <= 2) throw new ProtectedResource();
+                updated.add(withAttributes(fcb, fcb.mode(), fcb.owner(), group.gid()));
+            }
+            commitAttributes(updated);
+        }
+    }
+
+    /** The resource a path names (a link itself) and, when recursive, everything below it. */
+    private static List<Fcb> affected(DirectoryHierarchy tree, User user, int cwd, String path, boolean recursive) {
+        Fcb start = tree.resolveAuthorized(cwd, path, NO_FOLLOW_FINAL_LINK, user).resource();
+        var result = new ArrayList<Fcb>();
+        var pending = new ArrayDeque<Fcb>();
+        pending.push(start);
+        while (!pending.isEmpty()) {
+            Fcb fcb = pending.pop();
+            result.add(fcb);
+            if (!recursive || fcb.type() != Fcb.Type.DIRECTORY) continue;
+            // Enumerating a directory lists it (r) and traverses it (x).
+            user.require(fcb, 5);
+            for (DirectoryEntry entry : tree.entries(fcb.id())) pending.push(tree.active(entry.child()));
+        }
+        return result;
+    }
+
+    private static Fcb withAttributes(Fcb fcb, int mode, int owner, int group) {
+        // Metadata-only change: the modification time records content changes only.
+        return new Fcb(fcb.type(), mode, fcb.id(), owner, group, fcb.parent(), fcb.firstIndex(), fcb.size(),
+                fcb.created(), fcb.modified());
+    }
+
+    /** Stages every FCB in one transaction and commits only if the result still mounts. */
+    private void commitAttributes(List<Fcb> updated) throws IOException {
+        try (var tx = storage.begin()) {
+            for (Fcb fcb : updated) tx.record(fcb.id(), fcb);
+            tx.identities().validate(tx.hierarchy());
+            tx.commit();
+        }
+    }
+
+    private static User userNamed(IdentityCatalog ids, String name) {
+        for (User u : ids.users) if (u != null && u.name().equals(name)) return u;
+        throw new DirectoryHierarchy.MissingEntry();
+    }
+
+    private static Group groupNamed(IdentityCatalog ids, String name) {
+        for (Group g : ids.groups) if (g != null && g.name().equals(name)) return g;
+        throw new DirectoryHierarchy.MissingEntry();
     }
 
     @Override public void close() throws IOException { storage.close(); }

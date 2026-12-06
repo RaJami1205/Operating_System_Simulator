@@ -475,6 +475,9 @@ class OperationalFileSystemTest {
             assertThrows(IOException.class, () -> fs.remove(root, 0, "/a", true, OperationalFileSystem.InUse.NONE));
             assertThrows(IOException.class, () -> fs.move(root, 0, "/a/b", "/moved"));
             assertThrows(IOException.class, () -> fs.makeDirectories(root, 0, List.of("/n1", "/n2")));
+            assertThrows(IOException.class, () -> fs.link(root, 0, "/a/b/f", "/l"));
+            assertThrows(IOException.class, () -> fs.changeMode(root, 0, 077, "/a/b/f"));
+            assertThrows(IOException.class, () -> fs.changeOwner(root, 0, "root", "/a", true));
             failing.set(false);
             assertEquals(List.of("b", "  c", "  f"), names(fs.listing(root, 0, "/a", true)));
         }
@@ -488,6 +491,132 @@ class OperationalFileSystemTest {
         // Remount runs the full physical and hierarchy validation: no orphan blocks or FCBs remain.
         try (var fs = OperationalFileSystem.mount(path())) {
             assertEquals(List.of(), fs.listing(fs.authenticate("root", pass), 0, "/a", false));
+        }
+    }
+
+    // ---- FS-F09 links and permissions ----------------------------------------------------
+
+    /** The listing row of one resource, found in its parent directory. */
+    static OperationalFileSystem.Listed entry(OperationalFileSystem fs, OperationalFileSystem.Actor actor, String path)
+            throws IOException {
+        int slash = path.lastIndexOf('/');
+        String parent = slash == 0 ? "/" : path.substring(0, slash);
+        String name = path.substring(slash + 1);
+        return fs.listing(actor, 0, parent, false).stream()
+                .filter(item -> item.name().equals(name))
+                .findFirst()
+                .orElseThrow();
+    }
+
+    @Test void linksAndPermissionsAreAuthorizedAtomicAndPersistent() throws Exception {
+        byte[] content = "hola".getBytes(StandardCharsets.UTF_8);
+        var none = OperationalFileSystem.InUse.NONE;
+        try (var fs = format()) {
+            var root = fs.authenticate("root", pass);
+            fs.createGroup(root, "dev");
+            int home = fs.createUser(root, "alice", "Alice", null, pass, pass).home();
+            fs.createUser(root, "bob", "Bob", null, pass, pass);
+            fs.createUser(root, "carol", "Carol", "dev", pass, pass);
+            var alice = fs.authenticate("alice", pass);
+            var bob = fs.authenticate("bob", pass);
+            var carol = fs.authenticate("carol", pass);
+            fs.makeDirectories(alice, home, List.of("docs"));
+            fs.create(alice, home, "docs/a.txt", Fcb.Type.FILE);
+            fs.write(alice, home, "docs/a.txt", content);
+
+            // A relative target is resolved from the link's directory, not from the caller's CWD.
+            fs.link(alice, home, "a.txt", "docs/l");
+            assertThrows(DirectoryHierarchy.MissingEntry.class, () -> fs.link(alice, home, "docs/a.txt", "docs/l2"));
+            assertArrayEquals(content, fs.read(alice, home, "docs/l", 0, content.length));
+            assertThrows(DirectoryHierarchy.InvalidType.class, () -> fs.link(alice, home, "/user/alice/docs", "x"));
+            assertThrows(DirectoryHierarchy.InvalidType.class, () -> fs.link(alice, home, "docs/a.txt/", "x"));
+            assertThrows(DirectoryHierarchy.AlreadyExists.class, () -> fs.link(alice, home, "a.txt", "docs/l"));
+            var link = entry(fs, root, "/user/alice/docs/l");
+            assertEquals(Fcb.Type.SYMBOLIC_LINK, link.fcb().type());
+            assertEquals(077, link.fcb().mode());
+            assertEquals("a.txt", link.target());
+            assertEquals(List.of("a.txt", "l"), names(fs.listing(alice, home, "docs", false)));
+            assertEquals("a.txt", fs.listing(alice, home, "docs/l", false).getFirst().target());
+            assertThrows(DirectoryHierarchy.InvalidType.class, () -> fs.listing(alice, home, "docs/l/", false));
+            assertThrows(DirectoryHierarchy.InvalidType.class, () -> fs.directory(alice, home, "docs/l"));
+
+            // chmod: owner or root only, follows the link, exactly six permission bits.
+            assertThrows(SecurityException.class, () -> fs.changeMode(bob, 0, 077, "/user/alice"));
+            assertThrows(IllegalArgumentException.class, () -> fs.changeMode(alice, home, 0100, "docs"));
+            fs.changeMode(alice, home, 075, ".");
+            fs.changeMode(alice, home, 075, "docs");
+            // Bob can traverse now, but the file is still 60, so he may not link to it.
+            assertThrows(SecurityException.class, () -> fs.link(bob, 0, "/user/alice/docs/a.txt", "/user/bob/la"));
+            fs.changeMode(alice, home, 064, "docs/l");
+            assertEquals(064, entry(fs, root, "/user/alice/docs/a.txt").fcb().mode());
+            assertEquals(077, entry(fs, root, "/user/alice/docs/l").fcb().mode());
+            fs.link(bob, 0, "/user/alice/docs/a.txt", "/user/bob/la");
+            assertArrayEquals(content, fs.read(bob, 0, "/user/bob/la", 0, content.length));
+            // Following a link checks traversal along the target path every time.
+            fs.changeMode(alice, home, 070, "docs");
+            assertThrows(SecurityException.class, () -> fs.read(bob, 0, "/user/bob/la", 0, content.length));
+
+            // chgrp: an owner may choose only its own groups (primary or users); root any active group.
+            fs.create(carol, 0, "/user/carol/c.txt", Fcb.Type.FILE);
+            assertThrows(SecurityException.class, () -> fs.changeGroup(carol, 0, "root", "/user/carol/c.txt", false));
+            assertThrows(SecurityException.class, () -> fs.changeGroup(alice, home, "dev", "docs/a.txt", false));
+            fs.changeGroup(carol, 0, "users", "/user/carol/c.txt", false);
+            assertEquals(1, entry(fs, root, "/user/carol/c.txt").fcb().group());
+            assertThrows(OperationalFileSystem.ProtectedResource.class, () -> fs.changeGroup(root, 0, "dev", "/user", false));
+            assertThrows(DirectoryHierarchy.MissingEntry.class, () -> fs.changeGroup(root, 0, "nobody", "/user/alice", false));
+            fs.changeGroup(root, 0, "dev", "/user/alice", false); // a HOME's group may change
+
+            // chown: root only; acts on a link itself; a protected resource rejects everything.
+            assertThrows(SecurityException.class, () -> fs.changeOwner(alice, home, "bob", "docs/a.txt", false));
+            assertThrows(OperationalFileSystem.ProtectedResource.class, () -> fs.changeOwner(root, 0, "bob", "/user/alice", true));
+            assertThrows(DirectoryHierarchy.MissingEntry.class, () -> fs.changeOwner(root, 0, "nobody", "/user/alice/docs", true));
+            fs.changeOwner(root, 0, "bob", "/user/alice/docs/l", false);
+            assertEquals(2, entry(fs, root, "/user/alice/docs/l").fcb().owner());
+            assertEquals(1, entry(fs, root, "/user/alice/docs/a.txt").fcb().owner());
+
+            // Recursive changes validate every resource first: one foreign resource changes nothing.
+            fs.changeGroup(root, 0, "root", "/user/alice/docs", false);
+            assertThrows(SecurityException.class, () -> fs.changeGroup(alice, home, "users", "docs", true));
+            assertEquals(0, entry(fs, root, "/user/alice/docs").fcb().group());
+            fs.changeOwner(root, 0, "alice", "/user/alice/docs", true);
+            fs.changeGroup(alice, home, "users", "docs", true);
+            for (String path : List.of("/user/alice/docs", "/user/alice/docs/a.txt", "/user/alice/docs/l")) {
+                assertEquals(1, entry(fs, root, path).fcb().owner());
+                assertEquals(1, entry(fs, root, path).fcb().group());
+            }
+
+            // A dangling link stays listable, cannot be followed and still holds its name.
+            fs.remove(alice, home, "docs/a.txt", false, none);
+            assertThrows(DirectoryHierarchy.DanglingLink.class, () -> fs.read(alice, home, "docs/l", 0, 1));
+            assertThrows(DirectoryHierarchy.DanglingLink.class, () -> fs.changeMode(alice, home, 060, "docs/l"));
+            fs.create(alice, home, "docs/b.txt", Fcb.Type.FILE);
+            assertThrows(DirectoryHierarchy.AlreadyExists.class, () -> fs.move(alice, home, "docs/b.txt", "docs/l"));
+            assertEquals(List.of("/user/alice/docs/l"), fs.whereis(alice, home, "l", ".").paths());
+        }
+        try (var fs = OperationalFileSystem.mount(path())) {
+            var root = fs.authenticate("root", pass);
+            assertEquals("a.txt", entry(fs, root, "/user/alice/docs/l").target());
+            assertEquals(2, entry(fs, root, "/user/alice").fcb().group());
+            assertEquals(1, entry(fs, root, "/user/alice/docs/l").fcb().owner());
+        }
+    }
+
+    @Test void linkChainsAreLimitedAndLoopsDetected() throws Exception {
+        try (var fs = format()) {
+            var root = fs.authenticate("root", pass);
+            fs.create(root, 0, "/f", Fcb.Type.FILE);
+            // Each link points at the previous one, so reading link n needs n resolutions.
+            int limit = DirectoryHierarchy.MAX_LINK_RESOLUTIONS;
+            fs.link(root, 0, "f", "/l1");
+            for (int n = 2; n <= limit + 1; n++) fs.link(root, 0, "l" + (n - 1), "/l" + n);
+            assertEquals(0, fs.read(root, 0, "/l" + limit, 0, 0).length);
+            assertThrows(DirectoryHierarchy.LinkLoop.class, () -> fs.read(root, 0, "/l" + (limit + 1), 0, 0));
+            assertThrows(DirectoryHierarchy.LinkLoop.class, () -> fs.link(root, 0, "l" + (limit + 1), "/extra"));
+            // Replacing the file with a link to the last link closes a loop.
+            fs.remove(root, 0, "/f", false, OperationalFileSystem.InUse.NONE);
+            assertThrows(DirectoryHierarchy.DanglingLink.class, () -> fs.read(root, 0, "/l1", 0, 0));
+            fs.move(root, 0, "/l2", "/f");
+            assertThrows(DirectoryHierarchy.LinkLoop.class, () -> fs.read(root, 0, "/l1", 0, 0));
         }
     }
 }

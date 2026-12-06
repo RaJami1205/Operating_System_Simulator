@@ -260,6 +260,7 @@ public final class IndexedStorage implements AutoCloseable {
         int slot = tx.view.freeSlot();
         Fcb child = new Fcb(type, mode, slot, owner, group, parentId, -1, 0, time, time);
         child.validate(g, slot);
+        if (type == Fcb.Type.SYMBOLIC_LINK) tree.setLinkTarget(slot, content);
         tree.add(child, new DirectoryEntry(slot, name));
         var entries = tree.entries(parentId);
         int parentSize = DirectoryCodec.encodedSize(entries);

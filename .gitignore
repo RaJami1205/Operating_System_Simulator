@@ -51,3 +51,9 @@ Desktop.ini
 .env
 .env.*
 !.env.example
+# ==============================
+# Virtual File System (Proyecto III)
+# ==============================
+# Virtual disks and their transient runtime discovery files (they hold a secret)
+*.fs
+*.runtime

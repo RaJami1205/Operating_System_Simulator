@@ -89,6 +89,8 @@ record Discovery(Path path, UUID disk, UUID instance, long pid, int port, byte[]
         try {
             try(var channel=FileChannel.open(tmp,options,protection(p.getParent()))) {
                 created=true;
+                // An elevated Windows process creates files owned by Administrators; claim them for the user.
+                Files.setOwner(tmp,current(tmp));
                 fileKey=Files.readAttributes(tmp,BasicFileAttributes.class,NOFOLLOW_LINKS).fileKey();
                 verifyProtection(tmp);
                 byte[] bytes=encode();

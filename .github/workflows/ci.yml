@@ -27,3 +27,22 @@ jobs:
 
       - name: Build and test with Maven Wrapper
         run: ./mvnw --batch-mode --no-transfer-progress verify
+
+  # The Virtual File System targets Windows Terminal; this job checks the same suite on Windows.
+  windows-compatibility:
+    name: Windows compatibility
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Eclipse Temurin JDK 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      - name: Build and test with Maven Wrapper
+        run: .\mvnw.cmd --batch-mode --no-transfer-progress verify

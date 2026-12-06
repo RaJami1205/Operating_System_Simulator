@@ -102,7 +102,7 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
-    static void validateIdentities(IndexedStorage storage) throws IOException {
+    private static void validateIdentities(IndexedStorage storage) throws IOException {
         try (var tx = storage.begin()) { tx.identities().validate(tx.hierarchy()); }
     }
 
@@ -311,7 +311,7 @@ public final class OperationalFileSystem implements AutoCloseable {
 
     /** Non-secret description of the authenticated caller and its current directory. */
     public record Profile(String username, String fullName, int uid, String group,
-                          String volume, String homePath, String cwdPath) {}
+                          String volume, String cwdPath) {}
 
     public Profile profile(Actor actor, int cwd) throws IOException {
         synchronized (storage) {
@@ -322,10 +322,9 @@ public final class OperationalFileSystem implements AutoCloseable {
                 user = actor(actor, ids);
                 group = ids.groups[user.gid()];
             }
-            String homePath = storage.absolutePath(user.home());
             String cwdPath = storage.absolutePath(cwd);
             String volume = storage.volume();
-            return new Profile(user.name(), user.fullName(), user.uid(), group.name(), volume, homePath, cwdPath);
+            return new Profile(user.name(), user.fullName(), user.uid(), group.name(), volume, cwdPath);
         }
     }
 
@@ -406,49 +405,23 @@ public final class OperationalFileSystem implements AutoCloseable {
         return fcb;
     }
 
-    /** Root-only detail of one open handle: who opened it and where the file is now. */
-    public record OpenFile(String username, String path) {}
-
-    public OpenFile openFile(Actor viewer, int openerUid, int fcbId) throws IOException {
-        synchronized (storage) {
-            String username;
-            try (var tx = storage.begin()) {
-                var ids = tx.identities();
-                root(viewer, ids);
-                username = ids.users[openerUid].name();
-            }
-            return new OpenFile(username, storage.absolutePath(fcbId));
-        }
-    }
-
     // ---- FS-F12 read-only views ----------------------------------------------------------
 
-    /** infoFS: global figures for any authenticated caller. */
-    Report info(Actor actor, Inspection.Activity activity) throws IOException {
+    /** infoFS: name, size, used and available space, for any authenticated caller. */
+    Report info(Actor actor) throws IOException {
         synchronized (storage) {
             Caller caller = caller(actor);
-            var inspection = new Inspection(storage, storage.hierarchy(), caller.identities(), activity);
-            return inspection.info();
+            var views = new FileSystemViews(storage, storage.hierarchy(), caller.identities(), List.of());
+            return views.info();
         }
     }
 
-    /** viewFCB: the metadata and blocks of one resource the caller may read. */
-    Report viewFcb(Actor actor, int cwd, String path, Inspection.Activity activity) throws IOException {
+    /** viewFCB: the FCB of one resource the caller may read. */
+    Report viewFcb(Actor actor, int cwd, String path, List<FileSystemViews.OpenHandle> handles) throws IOException {
         synchronized (storage) {
             Caller caller = caller(actor);
-            var inspection = new Inspection(storage, storage.hierarchy(), caller.identities(), activity);
-            return inspection.viewFcb(caller.user(), cwd, path);
-        }
-    }
-
-    /** inspectFS: read-only internal structures, root only. */
-    Report inspect(Actor actor, int cwd, int view, int start, int count, String path,
-                   Inspection.Activity activity) throws IOException {
-        synchronized (storage) {
-            Caller caller = caller(actor);
-            if (caller.user().uid() != 0) throw denied();
-            var inspection = new Inspection(storage, storage.hierarchy(), caller.identities(), activity);
-            return inspection.inspect(caller.user(), cwd, view, start, count, path);
+            var views = new FileSystemViews(storage, storage.hierarchy(), caller.identities(), handles);
+            return views.viewFcb(caller.user(), cwd, path);
         }
     }
 

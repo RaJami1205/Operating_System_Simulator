@@ -1,5 +1,6 @@
 package io.github.rajami1205.filesystem.presentation;
 
+import io.github.rajami1205.filesystem.model.disk.Fcb;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -52,7 +53,7 @@ class CommandLineTest {
     @Test void chmodModeIsExactlyTwoOctalDigits() {
         assertEquals(075, Shell.parseMode("75"));
         assertEquals(0, Shell.parseMode("00"));
-        assertEquals("rw-r-- 64", Shell.modeText(Shell.parseMode("64")));
+        assertEquals("rw-r-- 64", Fcb.modeText(Shell.parseMode("64")));
         for (String invalid : List.of("7", "750", "78", "x5", "", "+7"))
             assertThrows(IllegalArgumentException.class, () -> Shell.parseMode(invalid));
     }

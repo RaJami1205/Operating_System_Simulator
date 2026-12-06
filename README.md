@@ -593,7 +593,7 @@ conectadas al mismo disco. Es una aplicación **independiente** del simulador Ja
 | FS-F09 | ✅ integrado (PR #92) | `ln` `chmod` `chown` `chgrp` |
 | FS-F10 | ✅ integrado (PR #93) | `cat` `less` `viewFilesOpen` |
 | FS-F11 | ✅ integrado (PR #94) | `note` |
-| FS-F12 | ✅ integrado (PR #95) | `infoFS` `viewFCB` `inspectFS` |
+| FS-F12 | ✅ integrado (PR #95) | `infoFS` `viewFCB` |
 | FS-F13 | 🔄 en rama `feature/fs-final-integration` | documentación, CI Windows, prueba desde el ZIP |
 
 Documentación técnica en [docs/filesystem](docs/filesystem/README.md): instalación,
@@ -693,7 +693,7 @@ y `help <comando>` muestra su sintaxis.
 | `help [comando]` | todos | Ayuda generada desde el registro de comandos | `help`, `help rm` |
 | `clear` | todos | Limpia la pantalla | `clear` |
 | `exit` | todos | Cierra la sesión; la última terminal libera el disco | `exit` |
-| `whoami` | todos | Usuario, nombre completo, UID, grupo y HOME | `whoami` |
+| `whoami` | todos | `username:`, `Full name:` y `Group:` (grupo primario) | `whoami` |
 | `pwd` | todos | Directorio actual | `pwd` |
 | `cd ruta` | todos (x) | Cambia de directorio | `cd /user/ana`, `cd ..`, `cd docs` |
 | `su [usuario]` | todos | Cambia de usuario (root por defecto); pide la contraseña del destino | `su`, `su ana` |
@@ -739,7 +739,7 @@ Cómo se comportan los links:
 |---|---|---|---|
 | `cat ruta` | r en el archivo, x en la ruta | Muestra el archivo completo como texto UTF-8. Lo abre en modo lectura y lo cierra al terminar, también si falla | `cat notas.txt`, `cat /user/ana/docs/atajo` |
 | `less ruta` | r en el archivo, x en la ruta | Lector a pantalla completa: `↑` `↓` línea, `PgUp` `PgDn` página, `Home` `End`, `q` sale. El archivo queda abierto hasta `q` | `less notas.txt` |
-| `viewFilesOpen` | todos (detalle: root) | Cantidad de archivos abiertos y de handles en **todas** las terminales. Root ve además sesión, usuario, modo, hora y ruta actual de cada uno | `viewFilesOpen` |
+| `viewFilesOpen` | todos | `Total de archivos abiertos: N`, contando **todas** las terminales; un archivo abierto por dos lectores cuenta una vez | `viewFilesOpen` |
 
 Cómo funcionan:
 
@@ -784,7 +784,7 @@ Cómo funciona:
   sus bloques, pide más si crece y libera los que sobran).
 - Mientras `note` está abierto, el archivo tiene un handle `WRITE` exclusivo: ningún `cat`,
   `less` ni otro `note` puede abrirlo (*el recurso está abierto por una sesión*) y `rm` lo
-  rechaza. `viewFilesOpen` lo muestra con modo `WRITE`.
+  rechaza. `viewFilesOpen` lo cuenta como abierto.
 - El guardado va al **mismo archivo** que se abrió: si alguien lo mueve con `mv` o re-apunta
   el link usado para abrirlo, se sigue guardando en el original. Al guardar se vuelven a
   revisar los permisos (w) sobre su ruta actual.
@@ -800,31 +800,14 @@ Cómo funciona:
   contenido y lo que se escriba **reemplaza todo el archivo**; una línea con solo `:x`
   termina y luego `S` guarda, `N` descarta o Enter sigue escribiendo.
 
-### Visualización del disco (FS-F12)
+### Información del disco (FS-F12)
 
 | Comando | Quién | Qué muestra |
 |---|---|---|
-| `infoFS` | cualquier usuario | Volumen (nombre, UUID, capacidad, bloque), espacio por categoría (reservados, índices, datos de directorios/archivos/links, libres) en bloques, bytes y %, una barra de uso, tamaño lógico vs asignado, overhead de índices, fragmentación interna, ocupación de las tablas FCB/usuarios/grupos y sesiones/archivos abiertos |
-| `viewFCB ruta` | r en el recurso (para un link, r en su directorio) | El FCB: ID, ruta, tipo, permisos, dueño, grupo, fechas, padre, primer índice, si está abierto; espacio lógico/asignado/fragmentación; la cadena índice → bloques de datos. **No sigue** el link final: muestra el FCB del link |
-| `inspectFS vista` | solo root, solo lectura | Las estructuras internas (tabla de abajo) |
+| `infoFS` | cualquier usuario | Nombre del FileSystem, tamaño, espacio utilizado y disponible. El utilizado incluye los metadatos reservados (MBR, superbloque, bitmap y tablas); utilizado + disponible = tamaño |
+| `viewFCB ruta` | r en el recurso (para un link, r en su directorio) | El FCB: ID, nombre, ruta, tipo, permisos, dueño, grupo, creación, modificación, tamaño, primer índice, si está abierto y, para un link, su destino. **No sigue** el link final: muestra el FCB del link |
 
-| Vista de `inspectFS` | Qué muestra |
-|---|---|
-| `mbr` | Campos del MBR con su offset y el hex de los bytes 0–511 |
-| `superblock` | Campos del superbloque (geometría, regiones, UUID, volumen, estado) y el hex de su cabecera |
-| `bitmap [start] [count]` | Mapa de bloques, una letra por bloque (`M` metadatos, `I` índice, `D` datos de directorio, `F` datos de archivo, `L` datos de link, `.` libre), 64 por fila. Por defecto 1024 bloques desde 0; máximo 16384 |
-| `block id` | Región, rol, bit del bitmap, FCB dueño y el hex del bloque. Un bloque libre no muestra contenido; en la tabla de usuarios la sal y el hash salen en cero |
-| `fcb` | Todos los FCB activos |
-| `file ruta` | El recorrido completo: entrada de directorio → FCB → índices → bloques de datos → bit del bitmap de cada bloque |
-| `directories [ruta]` | Árbol de directorios desde la ruta (`/` por defecto) con sus entradas y bloques |
-| `users` / `groups` | Usuarios (grupos, HOME, creación; nunca sal ni hash) y grupos con sus miembros |
-| `sessions` / `runtime` | Conexiones (estado, usuario, directorio actual, handles) y el runtime (estado, PID, puerto, disco; nunca el secreto) |
-| `integrity` | Ejecuta de nuevo las validaciones reales del disco (estructura, bloques, jerarquía, identidades) y dice OK o el fallo |
-
-- Todo sale de las estructuras reales del disco en el momento del comando; nada se escribe.
-- Las tablas se ajustan al ancho de la terminal (las celdas largas terminan en `~`); con menos
-  de 80 columnas el hex usa 8 bytes por fila y el mapa 32 bloques. Si la respuesta superaría
-  8 MiB se corta y se avisa.
+Ambos salen de las estructuras reales del disco en el momento del comando; nada se escribe.
 
 Reglas generales:
 
@@ -882,21 +865,17 @@ comparte). Al hacer `exit` en la última, el runtime guarda, borra ese archivo y
 12. B (ana): `rm a.txt` → `ls` sigue mostrando `atajo`; `chmod 60 atajo` → *el link apunta a un recurso que ya no existe*.
 13. B (ana): `cd /user/ana` → `touch nota.txt` → `cat nota.txt` → *(archivo vacío)*. `cat docs` → *tipo inválido*.
 14. A (root): `chgrp users /user/ana` (en el paso 11 quedó en `dev` y beto no podría entrar). B (ana): `chmod 64 nota.txt` → `less nota.txt` (queda abierto).
-15. A (root): `viewFilesOpen` → `Archivos abiertos: 1  (handles: 1)` y la fila de ana con `READ`. `rm /user/ana/nota.txt` → *el recurso está abierto por una sesión*.
-16. Terminal C: `java myFileSystem prueba.fs` como `beto` → `less /user/ana/nota.txt` (dos lectores a la vez). A: `viewFilesOpen` → `1 (handles: 2)`.
-17. `q` en B y en C. C (beto): `viewFilesOpen` muestra solo los totales. A: `viewFilesOpen` → `0 (handles: 0)` y `rm /user/ana/nota.txt` funciona.
+15. A (root): `viewFilesOpen` → `Total de archivos abiertos: 1`. `rm /user/ana/nota.txt` → *el recurso está abierto por una sesión*.
+16. Terminal C: `java myFileSystem prueba.fs` como `beto` → `less /user/ana/nota.txt` (dos lectores a la vez). A: `viewFilesOpen` → sigue en `1` (dos lectores, un archivo).
+17. `q` en B y en C. A: `viewFilesOpen` → `0` y `rm /user/ana/nota.txt` funciona.
 18. B (ana): `note carta.txt` → *no existe* (`note` no crea). `touch carta.txt` → `note carta.txt` → escribir `hola`, Enter, `ñandú 😀` → `Ctrl+X` → la barra pregunta → `S` → *Guardado*. `cat carta.txt` muestra las dos líneas.
-19. B: `note carta.txt` (queda abierto). A (root): `cat /user/ana/carta.txt` → *el recurso está abierto por una sesión*; `viewFilesOpen` → la fila de ana con `WRITE`; `rm /user/ana/carta.txt` → rechazado.
+19. B: `note carta.txt` (queda abierto). A (root): `cat /user/ana/carta.txt` → *el recurso está abierto por una sesión*; `viewFilesOpen` → `1`; `rm /user/ana/carta.txt` → rechazado.
 20. B: escribir algo → `Ctrl+X` → `Esc` (sigue editando) → `Ctrl+X` → `N` → *Cambios descartados*. `cat carta.txt` sin cambios. `note carta.txt` → `Ctrl+X` sin tocar nada → *Sin cambios*.
 21. B: `note carta.txt` y escribir algo. A (root): `chmod 40 /user/ana/carta.txt`. B: `Ctrl+X` → `S` → la barra dice *No se guardó: acceso denegado* y el texto sigue ahí. A: `chmod 60 /user/ana/carta.txt`. B: `Ctrl+X` → `S` → *Guardado*.
-22. B: `note carta.txt`, escribir algo y **cerrar la ventana** de B. A: `viewFilesOpen` → `0 (handles: 0)` en unos segundos; `cat /user/ana/carta.txt` muestra lo último guardado.
-23. B (ana): `infoFS` → los bloques de cada categoría suman el total; `Datos de archivos` crece tras guardar `carta.txt`. `viewFCB carta.txt` → tamaño lógico, bloques, fragmentación y la cadena de índices.
+22. B: `note carta.txt`, escribir algo y **cerrar la ventana** de B. A: `viewFilesOpen` → `0` en unos segundos; `cat /user/ana/carta.txt` muestra lo último guardado.
+23. B (ana): `infoFS` → nombre, tamaño, utilizado y disponible (utilizado + disponible = tamaño); el utilizado crece tras guardar `carta.txt`. `viewFCB carta.txt` → nombre, dueño, fechas, tamaño, primer índice y *Abierto: no*.
 24. B: `less carta.txt` (queda abierto). A (root): `viewFCB /user/ana/carta.txt` → *Abierto: sí, 1 lectura(s)*. `q` en B. C (beto): `viewFCB /user/ana/carta.txt` → *acceso denegado* si el archivo está en `60`; `viewFCB /user/ana/docs/atajo` muestra el FCB del link.
-25. A (root): `inspectFS file /user/ana/carta.txt` → entrada → FCB → índice → datos → bits `1 ocupado`. Con el número de un bloque de datos: `inspectFS block <n>` → el hex muestra el texto de la carta.
-26. A: `inspectFS bitmap` y `inspectFS bitmap 140 200` → letras `M I D F L .`. `inspectFS block <un bloque .>` → *libre: no se muestra contenido residual*.
-27. A: `inspectFS block <inicio de la tabla de usuarios>` (sale en `inspectFS superblock`) → nombres visibles, sal y hash en cero. `inspectFS users`, `groups`, `sessions` (B y C conectados), `runtime` (sin secreto), `mbr`, `fcb`, `directories /user`.
-28. A: `inspectFS integrity` → todo `OK`. B (ana): `inspectFS mbr` → *acceso denegado*.
-29. `exit` en todas → `prueba.fs.runtime` desaparece. Volver a montar, `ls -R /user/ana` y `cat /user/ana/carta.txt`: todo persiste.
+25. `exit` en todas → `prueba.fs.runtime` desaparece. Volver a montar, `ls -R /user/ana` y `cat /user/ana/carta.txt`: todo persiste.
 
 ---
 
@@ -908,7 +887,7 @@ Validaciones automatizadas **reportadas** en el desarrollo del Proyecto II:
 |---|---:|---|
 | **Última baseline integrada en `dev` confirmada (A03)** | **1279** | BUILD SUCCESS · 0 failures/errors/skipped |
 | **Implementación A04 en `fix/a04-scheduling-numeric-safety`** | **1289** | BUILD SUCCESS · 0 failures/errors/skipped |
-| **Proyecto III (FS-F12, incluye las de Proyectos I y II)** | **1454** (1430 Surefire + 24 Failsafe) | BUILD SUCCESS · 0 failures/errors/skipped |
+| **Proyecto III (final, incluye las de Proyectos I y II)** | **1452** (1428 Surefire + 24 Failsafe) | BUILD SUCCESS · 0 failures/errors/skipped |
 
 > [!NOTE]
 > A04 superó su implementación y Final Diff Audit, pero **su merge hacia `dev` no está

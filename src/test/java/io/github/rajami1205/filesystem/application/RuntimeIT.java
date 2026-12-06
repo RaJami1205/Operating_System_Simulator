@@ -164,15 +164,12 @@ class RuntimeIT {
             UUID first=a.openRead("/f");
             b.openRead("/f");
             assertArrayEquals(content,a.readRange(first,0,RuntimeWire.MAX_READ));
-            var view=c.openFiles();
-            assertEquals(1,view.files());
-            assertEquals(2,view.handles());
-            assertEquals(2,view.detail().size());
+            assertEquals(1,c.openFiles());
             assertEquals(RuntimeWire.FILE_IN_USE,assertThrows(RuntimeClient.Failure.class,()->c.remove("/f",false)).code);
             a.closeFile(first);
             b.close(); // Abrupt transport loss: the Runtime releases the handle when it sees EOF.
             long limit=System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
-            while(c.openFiles().handles()!=0) {
+            while(c.openFiles()!=0) {
                 assertTrue(System.nanoTime()<limit,"the disconnected reader kept its handle");
                 Thread.sleep(20);
             }

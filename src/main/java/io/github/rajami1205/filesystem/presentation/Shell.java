@@ -1,5 +1,6 @@
 package io.github.rajami1205.filesystem.presentation;
 
+import io.github.rajami1205.filesystem.application.Report;
 import io.github.rajami1205.filesystem.application.RuntimeClient;
 import io.github.rajami1205.filesystem.model.disk.Fcb;
 import java.io.ByteArrayOutputStream;
@@ -105,14 +106,12 @@ final class Shell {
                         Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::less),
                 new Command("note", "note path", "Edita un archivo existente (Ctrl+X: S guarda, N descarta, Esc sigue)",
                         Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::note),
-                new Command("viewFilesOpen", "viewFilesOpen", "Muestra los archivos abiertos (detalle solo root)",
+                new Command("viewFilesOpen", "viewFilesOpen", "Muestra el total de archivos abiertos",
                         Availability.MOUNTED, 0, 0, Set.of(), Set.of(), this::viewFilesOpen),
-                new Command("infoFS", "infoFS", "Muestra el uso del disco y las tablas",
+                new Command("infoFS", "infoFS", "Muestra el nombre, el tamaño, el espacio utilizado y el disponible",
                         Availability.MOUNTED, 0, 0, Set.of(), Set.of(), this::infoFS),
-                new Command("viewFCB", "viewFCB path", "Muestra el FCB, el espacio y la cadena de índices",
-                        Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::viewFCB),
-                new Command("inspectFS", "inspectFS view [args]", INSPECT_HELP,
-                        Availability.MOUNTED, 1, 3, Set.of(), Set.of(), this::inspectFS));
+                new Command("viewFCB", "viewFCB path", "Muestra el FCB de un archivo, directorio o link",
+                        Availability.MOUNTED, 1, 1, Set.of(), Set.of(), this::viewFCB));
     }
 
     // ---- Session start -------------------------------------------------------------------
@@ -290,8 +289,9 @@ final class Shell {
     }
 
     private void whoami(CommandLine.Arguments arguments) {
-        print(sanitize(profile.username()) + " (" + sanitize(profile.fullName()) + ")");
-        print("UID " + profile.uid() + "  grupo " + sanitize(profile.group()) + "  HOME " + sanitize(profile.homePath()));
+        print("username: " + sanitize(profile.username()));
+        print("Full name: " + sanitize(profile.fullName()));
+        print("Group: " + sanitize(profile.group()));
     }
 
     private void pwd(CommandLine.Arguments arguments) {
@@ -344,7 +344,7 @@ final class Shell {
         try {
             confirmation = askSecret("Confirmar contraseña: ");
             client.createUser(username, group, fullName, password, confirmation);
-            printSuccess("Usuario creado: " + sanitize(username) + " (HOME /user/" + sanitize(username) + ")");
+            printSuccess("Usuario creado: " + sanitize(username));
         } finally {
             Arrays.fill(password, '\0');
             clearSecret(confirmation);
@@ -395,7 +395,7 @@ final class Shell {
                 name += "  [sin acceso: contenido omitido]";
             }
             String time = LISTING_TIME.format(Instant.ofEpochMilli(item.modified()));
-            String row = String.format(LISTING_ROW, typeLabel(item.type()), modeText(item.mode()),
+            String row = String.format(LISTING_ROW, typeLabel(item.type()), Fcb.modeText(item.mode()),
                     sanitize(item.owner()), sanitize(item.group()), item.size(), time, name);
             if (item.denied()) {
                 printStyled(row, AttributedStyle.YELLOW);
@@ -415,11 +415,6 @@ final class Shell {
             case 2 -> "dir";
             default -> "link";
         };
-    }
-
-    /** Owner and group digits as rwx text plus the octal value, for example "rwxr-x 75". */
-    static String modeText(int mode) {
-        return Fcb.modeText(mode);
     }
 
     private void rm(CommandLine.Arguments arguments) throws IOException {
@@ -466,7 +461,7 @@ final class Shell {
         String path = arguments.positional().get(1);
         int mode = parseMode(modeText);
         client.changeMode(mode, path);
-        printSuccess("Permisos de " + sanitize(path) + ": " + modeText(mode));
+        printSuccess("Permisos de " + sanitize(path) + ": " + Fcb.modeText(mode));
     }
 
     /** Exactly two octal digits, owner then group, for example "75". */
@@ -579,102 +574,32 @@ final class Shell {
         }
     }
 
-    private static final String OPEN_FILE_ROW = "%-8s  %-12s %-5s  %-16s  %s";
-
     private void viewFilesOpen(CommandLine.Arguments arguments) throws IOException {
-        RuntimeClient.OpenFiles view = client.openFiles();
-        print("Archivos abiertos: " + view.files() + "  (handles: " + view.handles() + ")");
-        if (profile.uid() != 0) {
-            if (view.handles() > 0) {
-                printStyled("El detalle por sesión solo lo ve root.", AttributedStyle.BRIGHT);
-            }
-            return;
-        }
-        if (view.detail().isEmpty()) {
-            return;
-        }
-        printStyled(String.format(OPEN_FILE_ROW, "SESIÓN", "USUARIO", "MODO", "DESDE", "RUTA"), AttributedStyle.CYAN);
-        for (RuntimeClient.OpenFile item : view.detail()) {
-            String session = item.session().toString().substring(0, 8);
-            String mode = item.write() ? "WRITE" : "READ";
-            String opened = LISTING_TIME.format(Instant.ofEpochMilli(item.opened()));
-            print(String.format(OPEN_FILE_ROW, session, sanitize(item.username()), mode, opened, sanitize(item.path())));
-        }
+        print("Total de archivos abiertos: " + client.openFiles());
     }
 
     // ---- Visualization (FS-F12) ------------------------------------------------------------
 
-    private static final String INSPECT_HELP = "Estructuras internas, solo root: mbr | superblock | "
-            + "bitmap [start] [count] | block id | fcb | file path | directories [path] | users | groups | "
-            + "sessions | runtime | integrity";
-    /** inspectFS view names in the order of their protocol codes 1 to 12. */
-    private static final List<String> INSPECT_VIEWS = List.of("mbr", "superblock", "bitmap", "block", "fcb",
-            "file", "directories", "users", "groups", "sessions", "runtime", "integrity");
-    private static final int DEFAULT_BITMAP_COUNT = 1024;
-
     private void infoFS(CommandLine.Arguments arguments) throws IOException {
-        ReportView.render(terminal, client.info());
+        printReport(client.info());
     }
 
     private void viewFCB(CommandLine.Arguments arguments) throws IOException {
         String path = arguments.positional().getFirst();
-        ReportView.render(terminal, client.viewFcb(path));
+        printReport(client.viewFcb(path));
     }
 
-    private void inspectFS(CommandLine.Arguments arguments) throws IOException {
-        List<String> positional = arguments.positional();
-        String viewName = positional.getFirst();
-        int viewIndex = INSPECT_VIEWS.indexOf(viewName);
-        if (viewIndex < 0) {
-            throw new IllegalArgumentException("vista desconocida: " + sanitize(viewName) + " (use help inspectFS)");
+    /** One "name: value" line per field, with the values aligned. */
+    private void printReport(Report report) {
+        printStyled(sanitize(report.title()), AttributedStyle.CYAN);
+        int nameWidth = 0;
+        for (Report.Field field : report.fields()) {
+            nameWidth = Math.max(nameWidth, field.name().length() + 1);
         }
-        List<String> rest = positional.subList(1, positional.size());
-        int start = 0;
-        int count = 0;
-        String path = "";
-        switch (viewName) {
-            case "bitmap" -> {
-                requireArguments(rest, 0, 2);
-                if (rest.size() >= 1) {
-                    start = number(rest.get(0));
-                }
-                count = DEFAULT_BITMAP_COUNT;
-                if (rest.size() == 2) {
-                    count = number(rest.get(1));
-                }
-            }
-            case "block" -> {
-                requireArguments(rest, 1, 1);
-                start = number(rest.getFirst());
-            }
-            case "file" -> {
-                requireArguments(rest, 1, 1);
-                path = rest.getFirst();
-            }
-            case "directories" -> {
-                requireArguments(rest, 0, 1);
-                path = "/";
-                if (rest.size() == 1) {
-                    path = rest.getFirst();
-                }
-            }
-            default -> requireArguments(rest, 0, 0);
+        for (Report.Field field : report.fields()) {
+            String label = String.format("%-" + nameWidth + "s", field.name() + ":");
+            print("  " + label + "  " + sanitize(field.value()));
         }
-        int viewCode = viewIndex + 1;
-        ReportView.render(terminal, client.inspect(viewCode, start, count, path));
-    }
-
-    private static void requireArguments(List<String> rest, int minimum, int maximum) {
-        if (rest.size() < minimum || rest.size() > maximum) {
-            throw new IllegalArgumentException("argumentos inválidos para esta vista (use help inspectFS)");
-        }
-    }
-
-    private static int number(String text) {
-        if (!text.matches("[0-9]{1,9}")) {
-            throw new IllegalArgumentException("se esperaba un número entero no negativo: " + sanitize(text));
-        }
-        return Integer.parseInt(text);
     }
 
     // ---- Input and output ----------------------------------------------------------------

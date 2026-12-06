@@ -10,10 +10,10 @@ Terminal → Presentation → Application → Model
 
 | Paquete `io.github.rajami1205.filesystem` | Clases | Responsabilidad |
 |---|---|---|
-| `presentation` | `FileSystemApplication`, `Shell`, `CommandLine`, `FormatWizard`, `Pager`, `Editor`, `TextBuffer`, `ReportView`, `Utf8Stream` | Terminal JLine: leer comandos, pedir datos, dibujar. No toca el disco |
+| `presentation` | `FileSystemApplication`, `Shell`, `CommandLine`, `FormatWizard`, `Pager`, `Editor`, `TextBuffer`, `Utf8Stream` | Terminal JLine: leer comandos, pedir datos, dibujar. No toca el disco |
 | `application` (cliente) | `RuntimeClient`, `Report` | Encontrar o arrancar el runtime y hablar el protocolo |
 | `application` (runtime) | `RuntimeMain`, `RuntimeServer`, `RuntimeWire`, `Discovery`, `Bootstrap` | Proceso dueño del disco: conexiones, sesiones, archivos abiertos |
-| `application` (operaciones) | `OperationalFileSystem`, `DirectoryHierarchy`, `IdentityCatalog`, `IndexedStorage`, `Inspection` | Permisos, rutas, transacciones, vistas de inspección |
+| `application` (operaciones) | `OperationalFileSystem`, `DirectoryHierarchy`, `IdentityCatalog`, `IndexedStorage`, `FileSystemViews` | Permisos, rutas, transacciones, `infoFS` y `viewFCB` |
 | `infrastructure.disk` | `VirtualDisk`, `DiskHeaderCodec`, `IndexedLayout`, `StorageCodec`, `DirectoryCodec`, `IdentityCodec` | Lectura/escritura de bloques y formatos binarios |
 | `infrastructure.security` | `Passwords` | PBKDF2 con la criptografía estándar de Java |
 | `model.disk`, `model.identity` | `DiskGeometry`, `AllocationBitmap`, `Fcb`, `IndexBlock`, `DirectoryEntry`, `Identity`, `Credential` | Reglas e invariantes sin E/S |
@@ -65,7 +65,7 @@ con prefijos distintos por rol (evita reenvíos y reflejos). Plazo de 10 s.
 | 29 LINK, 30 CHMOD, 31 CHOWN, 32 CHGRP | F09 | 4 OK |
 | 33 OPEN_READ, 35 READ_RANGE, 37 CLOSE, 38 FILES_OPEN | F10 | 34 OPENED / 36 DATA / 4 OK / 39 OPEN_FILES |
 | 40 OPEN_EDIT, 41 SAVE | F11 | 34 OPENED / 4 OK |
-| 42 INFO, 43 VIEW_FCB, 44 INSPECT | F12 | 45 REPORT |
+| 42 INFO, 43 VIEW_FCB | F12 | 45 REPORT (título y pares campo/valor) |
 
 Error (255): código (u16) y resultado (u8: 0 sin cambios, 1 revertido, 2 indeterminado).
 Códigos: 1 autenticación, 2 acceso denegado, 3 protocolo, 4 solicitud inválida, 5 límite de
@@ -111,8 +111,6 @@ no la repite.
 - **Recorrido**: cada directorio de la ruta necesita x; listar necesita r+x; crear, borrar o
   renombrar en un directorio necesita w+x.
 - **Protegidos**: `/`, `/root`, `/user` y los HOME no se borran, mueven ni cambian de dueño.
-- **Inspección**: `inspectFS` es solo para root; ninguna vista muestra sal, hash, el secreto
-  del runtime ni el contenido de bloques libres.
 - **Alcance**: protege contra otros usuarios del sistema virtual. No cifra el disco ni protege
   contra un administrador del equipo: el tráfico local no está cifrado y el `.fs` se puede leer
   con permisos del sistema operativo.

@@ -24,7 +24,7 @@ Cada región ocupa bloques completos:
 | Tabla de FCB | siguiente | `min(16384, max(128, bytesDelDisco / 4096))` registros × 128 B |
 | Área dinámica | resto | Bloques de índice y de datos de archivos, directorios y links |
 
-Ejemplo de 10 MiB con bloque de 512 B (lo que muestra `format` y `inspectFS superblock`):
+Ejemplo de 10 MiB con bloque de 512 B (lo que muestra la vista previa de `format`):
 
 | Región | Bloques |
 |---|---|
@@ -138,7 +138,7 @@ Grupo: `0` estado, `4` GID, `8` largo del nombre, `12` nombre (32 B ASCII), `48`
 
 - El UID/GID es la posición en su tabla. root es UID 0 y grupo 0; `users` es el grupo 1.
 - La pertenencia a grupos no se guarda: es el grupo primario más `users` (salvo root).
-- Nunca se guarda la contraseña: solo sal aleatoria y hash. `inspectFS` los muestra en cero.
+- Nunca se guarda la contraseña: solo sal aleatoria y hash, que ningún comando muestra.
 
 ## Árbol inicial
 

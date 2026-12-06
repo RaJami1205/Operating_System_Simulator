@@ -11,7 +11,7 @@ completos y más casos están en el README principal (*Cómo probarlo*).
    - `java myFileSystem` → `format`.
    - Responder: `demo.fs`, volumen `Demo`, `10`, `512`, contraseña de root dos veces.
    - Revisar la vista previa del layout y confirmar con `S`.
-   - Ejecutar `infoFS` e `inspectFS superblock`.
+   - Ejecutar `infoFS`: nombre, tamaño, espacio utilizado y disponible.
 3. **Identidades y árbol (A, root)**
    - `groupadd dev` → `useradd ana --group dev` → `useradd beto`.
    - `ls -R /`, `whoami`, `pwd`.
@@ -36,17 +36,12 @@ completos y más casos están en el README principal (*Cómo probarlo*).
    - El directorio de A no cambia.
 8. **Archivos abiertos**
    - B: `less docs/a.txt` (queda abierto).
-   - A: `viewFilesOpen` muestra el handle `READ` de ana.
+   - A: `viewFilesOpen` → `Total de archivos abiertos: 1`.
    - A: `note /user/ana/docs/a.txt` → *el recurso está abierto*.
    - A: `rm /user/ana/docs/a.txt` → rechazado.
    - B: `q`. A: `note` ahora abre con `WRITE`.
    - B: `cat docs/a.txt` → *en uso*. A: `Ctrl+X` para cerrar el editor.
-9. **Inspección (A, root)**
-   - `inspectFS file /user/ana/docs/a.txt`: entrada → FCB → índice → datos → bits del bitmap.
-   - `inspectFS block <bloque de datos>`: el texto en hex.
-   - `inspectFS bitmap 720 80`, `inspectFS users` (sin sal ni hash), `inspectFS sessions` y
-     `inspectFS integrity` (todo OK).
-10. **Cierre y persistencia**
+9. **Cierre y persistencia**
     - Cerrar la ventana de B: A sigue funcionando y `viewFilesOpen` vuelve a 0.
     - `exit` en A: `demo.fs.runtime` desaparece.
     - `java myFileSystem demo.fs` → login → `cat /user/ana/docs/a.txt`: todo persiste.

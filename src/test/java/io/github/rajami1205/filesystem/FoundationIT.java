@@ -42,7 +42,9 @@ class FoundationIT {
                 "whoami", "groupadd profes", "useradd ana --group profes", "Ana Lopez", "anapw", "anapw",
                 "su ana", "anapw", "pwd", "useradd x", "exit", ""));
         assertTrue(formatSession.contains("root@Vol:/root# "), formatSession);
-        assertTrue(formatSession.contains("UID 0  grupo root  HOME /root"), formatSession);
+        assertTrue(formatSession.contains("username: root"), formatSession);
+        assertTrue(formatSession.contains("Full name: root"), formatSession);
+        assertTrue(formatSession.contains("Group: root"), formatSession);
         assertTrue(formatSession.contains("Usuario creado: ana"), formatSession);
         assertTrue(formatSession.contains("ana@Vol:/user/ana$ /user/ana"), formatSession);
         assertTrue(formatSession.contains("useradd es solo para root"), formatSession);

@@ -49,8 +49,8 @@ class RuntimeWireTest {
         assertEquals(16,GET_PROFILE); assertEquals(17,PROFILE); assertEquals(18,USERADD); assertEquals(20,PASSWD);
         size(GET_PROFILE,0);
         assertThrows(Protocol.class,()->size(GET_PROFILE,1));
-        size(PROFILE,8464);
-        assertThrows(Protocol.class,()->size(PROFILE,8465));
+        size(PROFILE,4366);
+        assertThrows(Protocol.class,()->size(PROFILE,4367));
         size(USERADD,1226);
         assertThrows(Protocol.class,()->size(USERADD,1227));
         assertThrows(Protocol.class,()->size(USERADD,9));

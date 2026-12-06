@@ -349,7 +349,7 @@ public final class RuntimeClient implements AutoCloseable {
     public Context session() throws IOException { return context(request(GET_SESSION,EMPTY,SESSION)); }
 
     public record Profile(String username, String fullName, int uid, String group,
-                          String volume, String homePath, String cwdPath) {}
+                          String volume, String cwdPath) {}
 
     public Profile profile() throws IOException {
         var b=ByteBuffer.wrap(request(GET_PROFILE,EMPTY,PROFILE));
@@ -359,10 +359,9 @@ public final class RuntimeClient implements AutoCloseable {
         int uid=b.getInt();
         String group=text(b,MAX_NAME);
         String volume=text(b,MAX_VOLUME);
-        String homePath=text(b,MAX_PATH);
         String cwdPath=text(b,MAX_PATH);
         end(b);
-        return new Profile(username,fullName,uid,group,volume,homePath,cwdPath);
+        return new Profile(username,fullName,uid,group,volume,cwdPath);
     }
 
     /** An empty group selects the default primary group (users). */
@@ -562,33 +561,16 @@ public final class RuntimeClient implements AutoCloseable {
         request(CLOSE,b.array(),OK);
     }
 
-    /** One handle of the Open File Table; only root receives these details. */
-    public record OpenFile(UUID session,boolean write,String username,String path,long opened) {}
-    public record OpenFiles(int files,int handles,List<OpenFile> detail) {}
-
-    public OpenFiles openFiles() throws IOException {
+    /** Total of distinct files open in any session. */
+    public int openFiles() throws IOException {
         return decodeOpenFiles(request(FILES_OPEN,EMPTY,OPEN_FILES));
     }
 
-    static OpenFiles decodeOpenFiles(byte[] data) throws IOException {
-        var b=ByteBuffer.wrap(data);
-        int files=b.getInt();
-        int handles=b.getInt();
-        int count=b.getInt();
-        if(files<0 || handles<files || count<0 || count>handles) throw new Protocol();
-        var detail=new ArrayList<OpenFile>();
-        for(int i=0;i<count;i++) {
-            if(b.remaining()<17) throw new Protocol();
-            UUID session=uuid(b);
-            int write=Byte.toUnsignedInt(b.get());
-            if(write>1) throw new Protocol();
-            String username=text(b,MAX_NAME);
-            String path=text(b,MAX_PATH);
-            if(b.remaining()<8) throw new Protocol();
-            detail.add(new OpenFile(session,write==1,username,path,b.getLong()));
-        }
-        end(b);
-        return new OpenFiles(files,handles,detail);
+    static int decodeOpenFiles(byte[] data) throws IOException {
+        if(data.length!=4) throw new Protocol();
+        int files=ByteBuffer.wrap(data).getInt();
+        if(files<0) throw new Protocol();
+        return files;
     }
 
     // ---- FS-F12 read-only views ----------------------------------------------------------
@@ -599,16 +581,6 @@ public final class RuntimeClient implements AutoCloseable {
 
     public Report viewFcb(String path) throws IOException {
         return Report.decode(request(VIEW_FCB,pathPayload(path),REPORT));
-    }
-
-    /** view uses the inspectFS codes 1 mbr to 12 integrity; start and count serve bitmap and block. */
-    public Report inspect(int view,int start,int count,String path) throws IOException {
-        var b=ByteBuffer.allocate(1+4+4+2+MAX_PATH);
-        b.put((byte)view);
-        b.putInt(start);
-        b.putInt(count);
-        putText(b,CharBuffer.wrap(path),MAX_PATH);
-        return Report.decode(request(INSPECT,used(b),REPORT));
     }
 
     private static byte[] pathPayload(String path) throws IOException {

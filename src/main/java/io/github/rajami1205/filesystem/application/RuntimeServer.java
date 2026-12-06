@@ -168,7 +168,7 @@ final class RuntimeServer implements AutoCloseable {
                 || resourceOperation(t) || view(t);
     }
     private static boolean view(int type) {
-        return type==INFO || type==VIEW_FCB || type==INSPECT;
+        return type==INFO || type==VIEW_FCB;
     }
     private static boolean resourceOperation(int type) {
         return type==MKDIR || type==TOUCH || type==LIST || type==REMOVE || type==MOVE || type==WHEREIS
@@ -236,13 +236,12 @@ final class RuntimeServer implements AutoCloseable {
     }
     private byte[] profile(Session s) throws IOException {
         var profile=fs.profile(s.actor,s.cwd);
-        var b=ByteBuffer.allocate(34+130+4+34+66+4098+4098);
+        var b=ByteBuffer.allocate(34+130+4+34+66+4098);
         putText(b,CharBuffer.wrap(profile.username()),MAX_NAME);
         putText(b,CharBuffer.wrap(profile.fullName()),MAX_FULL_NAME);
         b.putInt(profile.uid());
         putText(b,CharBuffer.wrap(profile.group()),MAX_NAME);
         putText(b,CharBuffer.wrap(profile.volume()),MAX_VOLUME);
-        putText(b,CharBuffer.wrap(profile.homePath()),MAX_PATH);
         putText(b,CharBuffer.wrap(profile.cwdPath()),MAX_PATH);
         return used(b);
     }
@@ -403,7 +402,7 @@ final class RuntimeServer implements AutoCloseable {
             }
             case FILES_OPEN -> {
                 end(b);
-                return encodeOpenFiles(openFiles(s));
+                return encodeOpenFiles(openFileCount());
             }
             default -> throw new Protocol();
         }
@@ -413,76 +412,35 @@ final class RuntimeServer implements AutoCloseable {
         switch(type) {
             case INFO -> {
                 end(b);
-                return fs.info(s.actor,activity());
+                return fs.info(s.actor);
             }
             case VIEW_FCB -> {
                 String path=text(b,MAX_PATH);
                 end(b);
-                return fs.viewFcb(s.actor,s.cwd,path,activity());
-            }
-            case INSPECT -> {
-                int view=Byte.toUnsignedInt(b.get());
-                int start=b.getInt();
-                int count=b.getInt();
-                String path=text(b,MAX_PATH);
-                end(b);
-                if(view<Inspection.MBR || view>Inspection.INTEGRITY) throw new Protocol();
-                return fs.inspect(s.actor,s.cwd,view,start,count,path,activity());
+                return fs.viewFcb(s.actor,s.cwd,path,openHandles());
             }
             default -> throw new Protocol();
         }
     }
-    /** Sessions and handles as they are now, without the discovery secret. */
-    private Inspection.Activity activity() {
-        var sessionRows=new ArrayList<Inspection.SessionInfo>();
-        for(Session session:sessions) {
-            int uid=-1;
-            if(session.actor!=null) {
-                uid=session.actor.uid();
-            }
-            int sessionHandles=0;
-            for(Handle handle:handles.values()) {
-                if(handle.session().equals(session.id)) {
-                    sessionHandles++;
-                }
-            }
-            sessionRows.add(new Inspection.SessionInfo(session.id,session.state.name(),uid,session.cwd,sessionHandles));
-        }
-        var openHandles=new ArrayList<Inspection.OpenHandle>();
+    /** The open handles as they are now, for the open status viewFCB shows. */
+    private List<FileSystemViews.OpenHandle> openHandles() {
+        var openHandles=new ArrayList<FileSystemViews.OpenHandle>();
         for(Handle handle:handles.values()) {
-            openHandles.add(new Inspection.OpenHandle(handle.fcb(),handle.write()));
+            openHandles.add(new FileSystemViews.OpenHandle(handle.fcb(),handle.write()));
         }
-        return new Inspection.Activity(life.name(),discovery.instance(),discovery.pid(),discovery.port(),
-                sessionRows,openHandles);
+        return openHandles;
     }
-    /** Global counts for every authenticated caller; per-handle detail only for root. */
-    private RuntimeClient.OpenFiles openFiles(Session s) throws IOException {
-        int distinctFiles=(int)handles.values().stream().map(Handle::fcb).distinct().count();
-        var detail=new ArrayList<RuntimeClient.OpenFile>();
-        if(s.actor.uid()==0) {
-            var ordered=new ArrayList<>(handles.values());
-            ordered.sort(Comparator.comparing(Handle::opened).thenComparing(Handle::id));
-            for(var handle:ordered) {
-                var view=fs.openFile(s.actor,handle.uid(),handle.fcb());
-                detail.add(new RuntimeClient.OpenFile(handle.session(),handle.write(),view.username(),view.path(),
-                        handle.opened().toEpochMilli()));
-            }
+    /** Distinct files with at least one handle in any session, for every authenticated caller. */
+    private int openFileCount() {
+        var files=new HashSet<Integer>();
+        for(Handle handle:handles.values()) {
+            files.add(handle.fcb());
         }
-        return new RuntimeClient.OpenFiles(distinctFiles,handles.size(),detail);
+        return files.size();
     }
-    // u32 distinct files, u32 handles, u32 count, then per handle: session UUID, u8 write, username,
-    // current path, opened epoch millis i64
-    static byte[] encodeOpenFiles(RuntimeClient.OpenFiles view) throws IOException {
-        var b=ByteBuffer.allocate(12+view.detail().size()*(16+1+2+MAX_NAME+2+MAX_PATH+8));
-        b.putInt(view.files()).putInt(view.handles()).putInt(view.detail().size());
-        for(var item:view.detail()) {
-            uuid(b,item.session());
-            b.put((byte)(item.write() ? 1 : 0));
-            putText(b,CharBuffer.wrap(item.username()),MAX_NAME);
-            putText(b,CharBuffer.wrap(item.path()),MAX_PATH);
-            b.putLong(item.opened());
-        }
-        return used(b);
+    // u32 distinct open files
+    static byte[] encodeOpenFiles(int files) {
+        return ByteBuffer.allocate(4).putInt(files).array();
     }
     private static boolean recursiveFlag(ByteBuffer b) throws Protocol {
         if(!b.hasRemaining()) throw new Protocol();

@@ -76,6 +76,35 @@ class FoundationIT {
         assertFalse(Files.exists(dir.resolve("vol.fs.runtime")));
     }
 
+    @Test void extractedInspectionAndReaderAtEof() throws Exception {
+        extractDistribution();
+        String initial = launch(0,String.join("\n","format","audit.fs","Audit","1","512","privatePw","privatePw","S",
+                "touch /empty","help inspectFS","inspectFS integrity","inspectFS mbr","infoFS","viewFCB /empty","exit",""));
+        assertTrue(initial.contains("OSFSIMG1") && initial.contains("D01 / D02 / D03") && initial.contains("Bytes asignados"),initial);
+        assertFalse(initial.contains("privatePw"));
+        awaitDiskReleased(dir.resolve("audit.fs"));
+        Path transcript=dir.resolve("reader.txt");
+        Process reader=start(transcript,"audit.fs");
+        try (OutputStream input=reader.getOutputStream()) {
+            send(input,"root\nprivatePw\nless /empty\n");
+            awaitOutput(transcript,"q + Enter para salir");
+            String conflict=launch(0,"root\nprivatePw\nviewFilesOpen\nnote /empty\nexit\n","audit.fs");
+            assertTrue(conflict.contains("READ") && conflict.contains("abierto por una sesi"),conflict);
+            send(input,"q\nexit\n");
+            terminatedReader(reader);
+        } finally {
+            if(reader.isAlive()) { reader.destroyForcibly(); terminatedReader(reader); }
+        }
+        awaitDiskReleased(dir.resolve("audit.fs"));
+        String write=launch(0,"root\nprivatePw\nnote /empty\nOK\n:x\nS\ncat /empty\nexit\n","audit.fs");
+        assertTrue(write.contains("Guardado: /empty") && write.contains("OK"),write);
+        awaitDiskReleased(dir.resolve("audit.fs"));
+    }
+
+    private static void terminatedReader(Process reader) throws InterruptedException {
+        assertTrue(reader.waitFor(30,TimeUnit.SECONDS));
+    }
+
     private void extractDistribution() throws IOException {
         Set<String> allowed = new HashSet<>(Set.of("myFileSystem.class", "README.md", "setup.ps1", "LICENSE-JLine.txt",
                 "lib/jline-terminal-3.30.6.jar", "lib/jline-terminal-ffm-3.30.6.jar", "lib/jline-native-3.30.6.jar",

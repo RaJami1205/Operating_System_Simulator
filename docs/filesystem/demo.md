@@ -25,6 +25,9 @@ completos y más casos están en el README principal (*Cómo probarlo*).
    - `note /user/ana/docs/a.txt`: escribir dos líneas con `ñ` y un emoji → `Ctrl+X` → `S`.
    - `cat` y `less` del archivo (`q` para salir).
    - `viewFCB /user/ana/docs/a.txt` e `infoFS`.
+   - Como root, ejecutar `inspectFS file /user/ana/docs/a.txt`. Localizar uno de sus bloques con
+     `inspectFS bitmap <inicio> 1` y comprobar el contenido con `inspectFS block <id>`.
+     Comparar `infoFS` antes y después de guardar. Ejecutar `inspectFS integrity`.
 6. **Links (A)**
    - `ln /user/ana/docs/a.txt /user/ana/atajo` → `ls /user/ana` muestra `atajo -> ...`.
    - `cat /user/ana/atajo` sigue el link; `viewFCB /user/ana/atajo` muestra el FCB del link.

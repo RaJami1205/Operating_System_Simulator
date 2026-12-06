@@ -24,6 +24,14 @@ final class RuntimeServer implements AutoCloseable {
         State state=State.CONNECTED;
         OperationalFileSystem.Actor actor;
         int home=-1,cwd=-1;
+        List<String> reportQuery;
+        int reportNext,reportCwd,reportType;
+        long reportRevision;
+        UUID listToken;
+        long listRevision;
+        int listOffset;
+        String listPath;
+        boolean listRecursive;
         Session(Socket socket) { this.socket=socket; }
         byte[] snapshot() {
             var b=ByteBuffer.allocate(29); uuid(b,id);
@@ -168,10 +176,10 @@ final class RuntimeServer implements AutoCloseable {
                 || resourceOperation(t) || view(t);
     }
     private static boolean view(int type) {
-        return type==INFO || type==VIEW_FCB;
+        return type==INFO || type==VIEW_FCB || type==INSPECT || type==FCB_PAGE || type==OFT_REPORT;
     }
     private static boolean resourceOperation(int type) {
-        return type==MKDIR || type==TOUCH || type==LIST || type==REMOVE || type==MOVE || type==WHEREIS
+        return type==LIST_PAGE || type==MKDIR || type==TOUCH || type==LIST || type==REMOVE || type==MOVE || type==WHEREIS
                 || type==LINK || type==CHMOD || type==CHOWN || type==CHGRP;
     }
     private static boolean mutation(int type) {
@@ -182,6 +190,7 @@ final class RuntimeServer implements AutoCloseable {
     private static int replyType(int requestType) {
         if(requestType==EXIT || mutation(requestType)) return OK;
         if(requestType==GET_PROFILE) return PROFILE;
+        if(requestType==LIST_PAGE) return LIST_ROWS;
         if(requestType==LIST) return LISTING;
         if(requestType==WHEREIS) return MATCHES;
         if(requestType==OPEN_READ || requestType==OPEN_EDIT) return OPENED;
@@ -261,6 +270,8 @@ final class RuntimeServer implements AutoCloseable {
                         try { cwd=fs.directory(actor,0,"/"); }
                         catch(SecurityException inaccessible) { throw new RuntimeClient.Failure(ACCESS_DENIED,0); }
                     }
+                    s.listToken=null;
+                    s.reportQuery=null;
                     s.actor=actor; s.home=home; s.cwd=cwd; s.state=State.COMMAND;
                     return s.snapshot();
                 });
@@ -272,7 +283,7 @@ final class RuntimeServer implements AutoCloseable {
         return coordinate(s,()->{
             if(!permitted(s.state,type)) throw new Protocol();
             if(type==SET_CWD) {
-                String path=text(b,4096); end(b); s.cwd=fs.directory(s.actor,s.cwd,path);
+                String path=text(b,4096); end(b); s.cwd=fs.directory(s.actor,s.cwd,path); s.listToken=null;
             } else if(type==GROUPADD) {
                 String name=text(b,MAX_NAME);
                 end(b);
@@ -311,11 +322,12 @@ final class RuntimeServer implements AutoCloseable {
                 fs.create(s.actor,s.cwd,path,Fcb.Type.FILE);
                 return EMPTY;
             }
-            case LIST -> {
+            case LIST, LIST_PAGE -> {
                 boolean recursive=recursiveFlag(b);
                 String path=text(b,MAX_PATH);
+                UUID token=type==LIST_PAGE ? uuid(b) : Bootstrap.ZERO;
                 end(b);
-                return encodeListing(fs.listing(s.actor,s.cwd,path,recursive));
+                return listingPage(s,path,recursive,token,type==LIST_PAGE);
             }
             case REMOVE -> {
                 boolean recursive=recursiveFlag(b);
@@ -410,6 +422,54 @@ final class RuntimeServer implements AutoCloseable {
     /** Runs under the Runtime lock, so the snapshot and the Runtime state it shows agree. */
     private Report runView(Session s,int type,ByteBuffer b) throws IOException {
         switch(type) {
+            case OFT_REPORT -> {
+                if (b.getInt()!=0) throw new Protocol();
+                end(b);
+                var fields=new ArrayList<Report.Field>();
+                fields.add(new Report.Field("Total de archivos abiertos",String.valueOf(openFileCount())));
+                if (s.actor.uid()==0) for (var h : handles.values())
+                    fields.add(new Report.Field("FCB "+h.fcb()+" "+(h.write()?"WRITE":"READ")+" UID "+h.uid()
+                            +" sesión "+h.session()+" "+h.opened(), h.origin()));
+                return new Report("Archivos abiertos",fields);
+            }
+            case INSPECT, FCB_PAGE -> {
+                if (type==INSPECT && s.actor.uid()!=0) throw new SecurityException("Se requiere root");
+                int page=b.getInt();
+                var args=new ArrayList<String>();
+                if(type==FCB_PAGE) args.add(text(b,MAX_PATH));
+                else {
+                    int count=Byte.toUnsignedInt(b.get());
+                    if(count<1 || count>3) throw new Protocol();
+                    for(int i=0;i<count;i++) args.add(text(b,MAX_PATH));
+                }
+                end(b);
+                if(page!=0 && (page!=s.reportNext || type!=s.reportType || !args.equals(s.reportQuery)
+                        || s.reportCwd!=s.cwd || fs.revision()!=s.reportRevision))
+                    throw new IllegalArgumentException("Informe caducado");
+                Report report;
+                if(type==FCB_PAGE) report=fs.viewFcb(s.actor,s.cwd,args.getFirst(),openHandles(),page);
+                else if(args.getFirst().equals("sessions") || args.getFirst().equals("runtime")) {
+                    if(args.size()!=1) throw new IllegalArgumentException("Sobran argumentos");
+                    var fields=new ArrayList<Report.Field>();
+                    if(args.getFirst().equals("runtime")) {
+                        var state=snapshot();
+                        fields.add(new Report.Field("Estado",state.lifecycle().name()));
+                        fields.add(new Report.Field("Admitidas",String.valueOf(state.admitted())));
+                        fields.add(new Report.Field("Autenticadas",String.valueOf(state.authenticated())));
+                        fields.add(new Report.Field("Handles",String.valueOf(state.handles())));
+                        fields.add(new Report.Field("Archivos abiertos",String.valueOf(state.distinctFiles())));
+                    } else for(var session:sessions)
+                        fields.add(new Report.Field(session.id.toString(),session.state+" UID "
+                                +(session.actor==null?"—":session.actor.uid())+" CWD FCB "+session.cwd));
+                    report=new Report(args.getFirst(),fields);
+                } else report=fs.inspect(s.actor,s.cwd,args,page,openHandles());
+                s.reportNext=report.next();
+                s.reportQuery=s.reportNext==0 ? null : List.copyOf(args);
+                s.reportRevision=fs.revision();
+                s.reportCwd=s.cwd;
+                s.reportType=type;
+                return report;
+            }
             case INFO -> {
                 end(b);
                 return fs.info(s.actor);
@@ -417,7 +477,7 @@ final class RuntimeServer implements AutoCloseable {
             case VIEW_FCB -> {
                 String path=text(b,MAX_PATH);
                 end(b);
-                return fs.viewFcb(s.actor,s.cwd,path,openHandles());
+                return fs.viewFcb(s.actor,s.cwd,path,openHandles(),0);
             }
             default -> throw new Protocol();
         }
@@ -463,12 +523,56 @@ final class RuntimeServer implements AutoCloseable {
     // depth u16, flags u8 (bit 0 denied), D02 type u8, mode u16, owner, group, size i64, mtime i64, name,
     // link target (empty unless a link)
     private static final int LISTED_FIXED=2+1+1+2+2+2+8+8+2+2;
-    static byte[] encodeListing(List<OperationalFileSystem.Listed> items) throws IOException {
-        int linkBytes=0;
-        for(var item:items) {
-            linkBytes+=DirectoryEntry.utf8Length(item.target(),MAX_PATH);
+    private static int listedBytes(OperationalFileSystem.Listed item) {
+        return LISTED_FIXED + DirectoryEntry.utf8Length(item.owner(), MAX_NAME)
+                + DirectoryEntry.utf8Length(item.group(), MAX_NAME)
+                + DirectoryEntry.utf8Length(item.name(), MAX_PATH)
+                + DirectoryEntry.utf8Length(item.target(), MAX_PATH);
+    }
+
+    int listingPageBytes = 64 * 1024; // Payload only; OSIP writes its fixed header separately.
+
+    private byte[] listingPage(Session s,String path,boolean recursive,UUID token,boolean paged) throws IOException {
+        int skip = 0;
+        if (!token.equals(Bootstrap.ZERO)) {
+            if (!token.equals(s.listToken) || !path.equals(s.listPath) || recursive!=s.listRecursive
+                    || s.listRevision!=fs.revision()) throw new IllegalArgumentException("Listado caducado");
+            skip = s.listOffset;
         }
-        int capacity=4+items.size()*(LISTED_FIXED+MAX_NAME*2+MAX_ENTRY_NAME)+MAX_PATH+linkBytes;
+        int budget = paged ? listingPageBytes : 8*1024*1024;
+        final int start = skip;
+        class Page {
+            final List<OperationalFileSystem.Listed> rows = new ArrayList<>();
+            int seen, bytes = paged ? 20 : 4;
+            boolean more;
+            boolean accept(OperationalFileSystem.Listed row) {
+                if (seen++ < start) return true;
+                int size = listedBytes(row);
+                if (size > budget-bytes) { more=true; return false; }
+                rows.add(row);
+                bytes+=size;
+                return true;
+            }
+        }
+        var page = new Page();
+        fs.visitListing(s.actor,s.cwd,path,recursive,page::accept);
+        if (page.more && (!paged || page.rows.isEmpty())) throw new IllegalArgumentException("Página insuficiente");
+        if (!paged) return encodeListing(page.rows);
+        s.listToken = page.more ? UUID.randomUUID() : null;
+        s.listOffset = start + page.rows.size();
+        s.listPath = path;
+        s.listRecursive = recursive;
+        s.listRevision = fs.revision();
+        var payload = ByteBuffer.allocate(page.bytes);
+        uuid(payload,s.listToken==null ? Bootstrap.ZERO : s.listToken);
+        payload.put(encodeListing(page.rows));
+        return payload.array();
+    }
+
+    static byte[] encodeListing(List<OperationalFileSystem.Listed> items) throws IOException {
+        int capacity=4;
+        for (var item : items) capacity=Math.addExact(capacity,listedBytes(item));
+        if (capacity>8*1024*1024) throw new IllegalArgumentException("Listado demasiado grande");
         var b=ByteBuffer.allocate(capacity);
         b.putInt(items.size());
         for(var item:items) {

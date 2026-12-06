@@ -35,7 +35,7 @@
 | FS-F06 (runtime) | 1418 | BUILD SUCCESS |
 | FS-F11 (editor) | 1450 (1426 + 24) | BUILD SUCCESS |
 | FS-F12 (visualización) | 1454 (1430 + 24) | BUILD SUCCESS |
-| Final (`infoFS`/`viewFCB` según el enunciado, sin `inspectFS`) | 1452 (1428 + 24) | BUILD SUCCESS, 0 fallos, 0 omitidas |
+| Baseline anterior a las correcciones de aceptación | 1452 (1428 + 24) | BUILD SUCCESS, 0 fallos, 0 omitidas |
 
 ## Prueba de humo desde el ZIP
 
@@ -60,7 +60,7 @@ corto en [demo.md](demo.md).
 
 - **Sin recuperación ante caídas**: no hay journal. Si el proceso muere a mitad de una
   escritura, el siguiente montaje valida y puede rechazar el disco.
-- **Terminal básica** (consola de IDE, entrada redirigida): las contraseñas se ven, `less` y
+- **Terminal básica** (consola de IDE, entrada redirigida): la lectura interactiva de credenciales exige control del eco, `less` y
   `note` funcionan por líneas y no hay colores. En Windows, el texto no ASCII redirigido
   necesita `-Dstdin.encoding=UTF-8 -Dstdout.encoding=UTF-8`.
 - `less` y `note` aplican un cambio de tamaño de la ventana al presionar la siguiente tecla.

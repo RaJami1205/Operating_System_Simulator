@@ -680,7 +680,7 @@ class RuntimeServerTest {
         return Long.parseLong(text.substring(0,text.indexOf(' ')));
     }
 
-    @Test void infoAndViewFcbShowOnlyTheRequestedFields() throws Exception {
+    @Test void infoAndViewFcbReconcileAllocationAndPermissions() throws Exception {
         var geometry=new DiskGeometry(1<<20,512);
         try(var fs=create()) {
             var root=fs.authenticate("root",pass);
@@ -698,11 +698,11 @@ class RuntimeServerTest {
             var r=session(server,"root");
             var b=session(server,"bob");
             try {
-                // infoFS: any user; exactly the four fields of the assignment, used plus available is the disk.
+                // Authenticated totals reconcile with the physical allocation.
                 Report info=report(server,b,INFO,EMPTY);
                 var names=new ArrayList<String>();
                 for(var field:info.fields()) names.add(field.name());
-                assertEquals(List.of("Nombre del FileSystem","Tamaño","Espacio utilizado","Disponible"),names);
+                assertTrue(names.containsAll(List.of("Nombre del FileSystem","Tamaño","Espacio utilizado","Disponible","Bloques libres","Índices","FCB activos")));
                 assertEquals(geometry.diskBytes(),bytesOf(value(info,"Tamaño")));
                 long used=bytesOf(value(info,"Espacio utilizado"));
                 long available=bytesOf(value(info,"Disponible"));
@@ -715,6 +715,8 @@ class RuntimeServerTest {
                 assertEquals("a.txt",value(fcb,"Nombre"));
                 assertEquals("/user/alice/a.txt",value(fcb,"Ruta"));
                 assertEquals("600 B",value(fcb,"Tamaño"));
+                assertEquals("424",value(fcb,"Fragmentación interna"));
+                assertEquals("1536",value(fcb,"Bytes asignados"));
                 assertEquals("alice (UID 1)",value(fcb,"Dueño"));
                 assertEquals("sí, 1 lectura(s)",value(fcb,"Abierto"));
                 assertEquals(0,errorCode(server,a,CLOSE,handleBytes(handle)));
@@ -733,6 +735,72 @@ class RuntimeServerTest {
                 server.disconnect(r);
                 server.disconnect(b);
             }
+        }
+    }
+
+    private byte[] inspectArgs(String... words) throws IOException {
+        var b=ByteBuffer.allocate(512).putInt(0).put((byte)words.length);
+        for(String word:words) putText(b,CharBuffer.wrap(word),MAX_PATH);
+        return used(b);
+    }
+
+    @Test void inspectionIsRootOnlyRedactedAndReadOnly() throws Exception {
+        try(var fs=create()) {
+            var actor=fs.authenticate("root",pass);
+            fs.createUser(actor,"ana","Ana",null,pass,pass);
+            fs.create(actor,0,"/doc",Fcb.Type.FILE);
+            fs.write(actor,0,"/doc",new byte[600]);
+        }
+        byte[] before=Files.readAllBytes(path());
+        try(var fs=OperationalFileSystem.mount(path());var server=new RuntimeServer(fs,UUID.randomUUID())) {
+            server.publish();
+            var root=session(server,"root"); var ordinary=session(server,"ana");
+            for(String cmd:List.of("mbr","superblock","bitmap","block 3","file /doc","fcb","directories","users","groups","runtime","sessions","integrity")) {
+                byte[] args=inspectArgs(cmd.split(" "));
+                assertEquals(ACCESS_DENIED,errorCode(server,ordinary,INSPECT,args));
+                var result=report(server,root,INSPECT,args);
+                assertFalse(result.fields().isEmpty());
+                if(cmd.equals("block 3")) assertTrue(value(result,"Contenido").contains("omitido"));
+                if(cmd.equals("file /doc")) assertEquals("424",value(result,"Fragmentación interna"));
+                if(cmd.equals("integrity")) assertEquals("OK",value(result,"D01 / D02 / D03"));
+            }
+            assertTrue(value(report(server,root,INSPECT,inspectArgs("block","2047")),"Contenido").contains("omitido"));
+            var second=session(server,"root");
+            server.acquire(root,"/doc",false); server.acquire(second,"/doc",false);
+            var details=report(server,root,OFT_REPORT,new byte[4]);
+            assertEquals("1",value(details,"Total de archivos abiertos"));
+            assertEquals(3,details.fields().size());
+            assertEquals(1,report(server,ordinary,OFT_REPORT,new byte[4]).fields().size());
+            server.disconnect(root);server.disconnect(second);server.disconnect(ordinary);
+        }
+        assertArrayEquals(before,Files.readAllBytes(path()));
+    }
+
+    private byte[] listingRequest(UUID token) throws IOException {
+        var b=ByteBuffer.allocate(128).put(flagged(1,"/")); uuid(b,token); return used(b);
+    }
+
+    @Test void boundedListingAndStaleCursor() throws Exception {
+        try(var fs=create();var server=new RuntimeServer(fs,UUID.randomUUID())) {
+            server.publish(); var root=session(server,"root");var other=session(server,"root");
+            server.listingPageBytes=80;
+            var names=new ArrayList<String>();
+            UUID token=Bootstrap.ZERO;
+            do {
+                byte[] payload=server.execute(root,LIST_PAGE,ByteBuffer.wrap(listingRequest(token)));
+                assertTrue(payload.length<=80);
+                var b=ByteBuffer.wrap(payload);token=uuid(b);
+                assertEquals(1,b.getInt());
+                b.position(b.position()+6);text(b,32);text(b,32);b.getLong();b.getLong();
+                names.add(text(b,MAX_PATH));text(b,MAX_PATH);end(b);
+            } while(!token.equals(Bootstrap.ZERO));
+            assertEquals(List.of("root","user"),names);
+            token=uuid(ByteBuffer.wrap(server.execute(root,LIST_PAGE,ByteBuffer.wrap(listingRequest(Bootstrap.ZERO)))));
+            byte[] next=listingRequest(token);
+            assertEquals(INVALID_REQUEST,errorCode(server,other,LIST_PAGE,next));
+            server.execute(other,CHMOD,ByteBuffer.allocate(8).put((byte)070).put(texts("/user")).flip());
+            assertEquals(INVALID_REQUEST,errorCode(server,root,LIST_PAGE,next));
+            server.disconnect(other);server.disconnect(root);
         }
     }
 

@@ -61,6 +61,8 @@ con prefijos distintos por rol (evita reenvíos y reflejos). Plazo de 10 s.
 | 1 HELLO, 3 PROOF | F06 | 2 CHALLENGE, 4 OK |
 | 10 LOGIN, 12 GET_SESSION, 13 SET_CWD, 14 SWITCH_IDENTITY, 15 EXIT | F06 | 11 SESSION / 4 OK |
 | 16 GET_PROFILE, 18 USERADD, 19 GROUPADD, 20 PASSWD | F07 | 17 PROFILE / 4 OK |
+| 46 LIST_PAGE | F08 | 47 LIST_ROWS: cursor de sesión y registros completos, presupuesto por página de 64 KiB |
+| 48 INSPECT, 49 FCB_PAGE, 50 OFT_REPORT | F12 | 45 REPORT: autorización y redacción antes de serializar |
 | 21 MKDIR, 22 TOUCH, 23 LIST, 25 REMOVE, 26 MOVE, 27 WHEREIS | F08 | 4 OK / 24 LISTING / 28 MATCHES |
 | 29 LINK, 30 CHMOD, 31 CHOWN, 32 CHGRP | F09 | 4 OK |
 | 33 OPEN_READ, 35 READ_RANGE, 37 CLOSE, 38 FILES_OPEN | F10 | 34 OPENED / 36 DATA / 4 OK / 39 OPEN_FILES |

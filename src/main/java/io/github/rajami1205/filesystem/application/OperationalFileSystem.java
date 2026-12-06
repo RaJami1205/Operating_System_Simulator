@@ -417,11 +417,20 @@ public final class OperationalFileSystem implements AutoCloseable {
     }
 
     /** viewFCB: the FCB of one resource the caller may read. */
-    Report viewFcb(Actor actor, int cwd, String path, List<FileSystemViews.OpenHandle> handles) throws IOException {
+    Report inspect(Actor actor,int cwd,List<String> args,int page,List<FileSystemViews.OpenHandle> handles) throws IOException {
+        synchronized(storage) {
+            Caller caller=caller(actor);
+            if(caller.user().uid()!=0) throw denied();
+            return new FileSystemViews(storage,storage.hierarchy(),caller.identities(),handles)
+                    .inspection(caller.user(),cwd,args,page);
+        }
+    }
+
+    Report viewFcb(Actor actor, int cwd, String path, List<FileSystemViews.OpenHandle> handles,int page) throws IOException {
         synchronized (storage) {
             Caller caller = caller(actor);
             var views = new FileSystemViews(storage, storage.hierarchy(), caller.identities(), handles);
-            return views.viewFcb(caller.user(), cwd, path);
+            return views.viewFcb(caller.user(), cwd, path,page);
         }
     }
 
@@ -517,15 +526,23 @@ public final class OperationalFileSystem implements AutoCloseable {
      * A non-directory path lists only itself, named as given; a final link is listed, not followed.
      */
     public List<Listed> listing(Actor actor, int cwd, String path, boolean recursive) throws IOException {
+        var result = new ArrayList<Listed>();
+        visitListing(actor, cwd, path, recursive, result::add);
+        return result;
+    }
+
+    long revision() { return storage.revision(); }
+
+    void visitListing(Actor actor, int cwd, String path, boolean recursive,
+                      java.util.function.Predicate<Listed> visit) throws IOException {
         synchronized (storage) {
             Caller caller = caller(actor);
             User user = caller.user();
             var tree = storage.hierarchy();
             Fcb target = tree.resolveAuthorized(cwd, path, NO_FOLLOW_FINAL_LINK, user).resource();
-            var result = new ArrayList<Listed>();
             if (target.type() != Fcb.Type.DIRECTORY) {
-                result.add(listed(caller, tree, 0, path, target, false));
-                return result;
+                visit.test(listed(caller, tree, 0, path, target, false));
+                return;
             }
             user.require(target, 5);
             var pending = new ArrayDeque<Listed>();
@@ -535,10 +552,9 @@ public final class OperationalFileSystem implements AutoCloseable {
                 boolean directory = item.fcb().type() == Fcb.Type.DIRECTORY;
                 boolean descend = recursive && directory && permits(user, item.fcb(), 5);
                 boolean denied = recursive && directory && !descend;
-                result.add(denied ? listed(caller, tree, item.depth(), item.name(), item.fcb(), true) : item);
+                if (!visit.test(denied ? listed(caller, tree, item.depth(), item.name(), item.fcb(), true) : item)) break;
                 if (descend) pushChildren(pending, caller, tree, item.fcb().id(), item.depth() + 1);
             }
-            return result;
         }
     }
 

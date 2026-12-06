@@ -16,7 +16,17 @@ import static io.github.rajami1205.filesystem.application.RuntimeWire.*;
 public record Report(String title, List<Field> fields) {
     public record Field(String name, String value) {}
 
-    static final int MAX_FIELDS = 32;
+    static final int MAX_FIELDS = 64;
+    static final String NEXT = "Página siguiente";
+
+    public int next() {
+        if (fields.isEmpty() || !fields.getLast().name().equals(NEXT)) return 0;
+        return Integer.parseInt(fields.getLast().value());
+    }
+
+    static void continuation(List<Field> fields, int next) {
+        fields.add(new Field(NEXT, Integer.toString(next)));
+    }
 
     // title, u8 field count, then name and value per field. Texts are u16 + UTF-8.
     static byte[] encode(Report report) throws IOException {

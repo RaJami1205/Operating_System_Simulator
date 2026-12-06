@@ -8,8 +8,8 @@ import java.util.ArrayList;
 import java.util.List;
 import org.jline.terminal.Size;
 import org.jline.terminal.Terminal;
-import org.jline.terminal.TerminalBuilder;
 import org.jline.terminal.impl.DumbTerminal;
+import org.jline.terminal.impl.ExternalTerminal;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -51,15 +51,12 @@ class EditorTest {
         assertEquals("", new TextBuffer("").text());
     }
 
+    // A pure-Java terminal on every OS: TerminalBuilder opens a real pty on Linux, which closes before the keys are read.
     private static Terminal screen(String keys, ByteArrayOutputStream output) throws Exception {
-        return TerminalBuilder.builder()
-                .system(false)
-                .type("xterm-256color")
-                .encoding(StandardCharsets.UTF_8)
-                .stdinEncoding(StandardCharsets.UTF_8)
-                .size(new Size(40, 10))
-                .streams(new ByteArrayInputStream(keys.getBytes(StandardCharsets.UTF_8)), output)
-                .build();
+        var input = new ByteArrayInputStream(keys.getBytes(StandardCharsets.UTF_8));
+        var terminal = new ExternalTerminal("editor", "xterm-256color", input, output, StandardCharsets.UTF_8);
+        terminal.setSize(new Size(40, 10));
+        return terminal;
     }
 
     private static Editor.Result edit(String original, String keys, List<String> saved) throws Exception {

@@ -361,13 +361,46 @@ public final class OperationalFileSystem implements AutoCloseable {
     private Fcb file(Actor actor, int cwd, String path, int mask) throws IOException {
         User u = activeActor(actor);
         Fcb fcb = storage.hierarchy().resolveAuthorized(cwd, path, FOLLOW_FINAL_LINK, u).resource();
-        u.require(fcb, mask);
+        // A directory is the wrong type, whatever its permission bits say.
         if (fcb.type() != Fcb.Type.FILE) throw new DirectoryHierarchy.InvalidType();
+        u.require(fcb, mask);
         return fcb;
     }
 
     public byte[] read(Actor actor, int cwd, String path, long offset, int length) throws IOException {
         synchronized (storage) { return storage.read(file(actor, cwd, path, 4).id(), offset, length); }
+    }
+
+    /**
+     * Reads up to maximum bytes of an open file. The handle binds the FCB, so its current path is
+     * reconstructed and authorized again on every read: a revoked permission exposes no more bytes.
+     */
+    public byte[] readOpened(Actor actor, int fcbId, long offset, int maximum) throws IOException {
+        synchronized (storage) {
+            User user = activeActor(actor);
+            var tree = storage.hierarchy();
+            Fcb fcb = tree.resolveAuthorized(0, tree.path(fcbId), NO_FOLLOW_FINAL_LINK, user).resource();
+            if (fcb.id() != fcbId || fcb.type() != Fcb.Type.FILE) throw denied();
+            user.require(fcb, 4);
+            if (offset < 0 || offset > fcb.size()) throw new IllegalArgumentException("Offset outside the file");
+            int length = (int) Math.min(maximum, fcb.size() - offset);
+            return storage.read(fcbId, offset, length);
+        }
+    }
+
+    /** Root-only detail of one open handle: who opened it and where the file is now. */
+    public record OpenFile(String username, String path) {}
+
+    public OpenFile openFile(Actor viewer, int openerUid, int fcbId) throws IOException {
+        synchronized (storage) {
+            String username;
+            try (var tx = storage.begin()) {
+                var ids = tx.identities();
+                root(viewer, ids);
+                username = ids.users[openerUid].name();
+            }
+            return new OpenFile(username, storage.absolutePath(fcbId));
+        }
     }
 
     public void write(Actor actor, int cwd, String path, byte[] content) throws IOException {

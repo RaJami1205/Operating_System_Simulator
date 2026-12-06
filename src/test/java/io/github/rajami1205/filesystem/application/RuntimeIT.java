@@ -146,6 +146,41 @@ class RuntimeIT {
         }
         awaitOwner(first); awaitOwner(second);
     }
+    @Test void readersShareAFileAcrossClientsUntilTheyCloseOrDisconnect() throws Exception {
+        Path path=dir.resolve("read.fs");
+        byte[] content="hola\nmundo ü\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try(var fs=OperationalFileSystem.format(path,geometry,"v",pass,pass)) {
+            var root=fs.authenticate("root",pass);
+            fs.create(root,0,"/f",io.github.rajami1205.filesystem.model.disk.Fcb.Type.FILE);
+            fs.write(root,0,"/f",content);
+        }
+        ProcessHandle owner;
+        try(var a=RuntimeClient.mount(path); var b=RuntimeClient.mount(path); var c=RuntimeClient.mount(path);
+            var d=Discovery.read(path.toRealPath())) {
+            owner=ProcessHandle.of(d.pid()).orElseThrow();
+            a.login("root",pass);
+            b.login("root",pass);
+            c.login("root",pass);
+            UUID first=a.openRead("/f");
+            b.openRead("/f");
+            assertArrayEquals(content,a.readRange(first,0,RuntimeWire.MAX_READ));
+            var view=c.openFiles();
+            assertEquals(1,view.files());
+            assertEquals(2,view.handles());
+            assertEquals(2,view.detail().size());
+            assertEquals(RuntimeWire.FILE_IN_USE,assertThrows(RuntimeClient.Failure.class,()->c.remove("/f",false)).code);
+            a.closeFile(first);
+            b.close(); // Abrupt transport loss: the Runtime releases the handle when it sees EOF.
+            long limit=System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
+            while(c.openFiles().handles()!=0) {
+                assertTrue(System.nanoTime()<limit,"the disconnected reader kept its handle");
+                Thread.sleep(20);
+            }
+            c.remove("/f",false);
+            assertEquals(0,a.list("/",false).stream().filter(e->e.name().equals("f")).count());
+        }
+        awaitOwner(owner);
+    }
     @Test void formattedImageSurvivesPublicationFailure() throws Exception {
         Path path=dir.resolve("v.fs");
         Files.createDirectory(Discovery.sidecar(path));

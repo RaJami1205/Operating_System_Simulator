@@ -21,6 +21,9 @@ final class RuntimeWire {
     static final int MKDIR=21, TOUCH=22, LIST=23, LISTING=24, REMOVE=25, MOVE=26, WHEREIS=27, MATCHES=28;
     // FS-F09: links and permissions.
     static final int LINK=29, CHMOD=30, CHOWN=31, CHGRP=32;
+    // FS-F10: read handles and the Open File Table view.
+    static final int OPEN_READ=33, OPENED=34, READ_RANGE=35, DATA=36, CLOSE=37, FILES_OPEN=38, OPEN_FILES=39;
+    static final int MAX_READ=64*1024;
     static final int MAX_NAME=32, MAX_FULL_NAME=128, MAX_VOLUME=64, MAX_PATH=4096, MAX_PASSWORD=512;
     static final int AUTH_FAILED=1, ACCESS_DENIED=2, INVALID_PROTOCOL=3, INVALID_REQUEST=4,
             CONNECTION_LIMIT=5, FILE_IN_USE=6, RUNTIME_UNAVAILABLE=7, RUNTIME_STOPPING=8,
@@ -85,6 +88,15 @@ final class RuntimeWire {
             case CHMOD -> n >= 3 && n <= 4099;
             // u8 flags, user or group name, path
             case CHOWN, CHGRP -> n >= 5 && n <= 1+34+4098;
+            case OPEN_READ -> n >= 2 && n <= 4098;
+            // handle UUID
+            case OPENED, CLOSE -> n == 16;
+            // handle UUID, offset i64, length i32
+            case READ_RANGE -> n == 28;
+            case DATA -> n <= MAX_READ;
+            case FILES_OPEN -> n == 0;
+            // u32 distinct files, u32 handles, u32 detail count, then records (see RuntimeServer.encodeOpenFiles)
+            case OPEN_FILES -> n >= 12;
             default -> false;
         };
         if (n < 0 || n > 8*1024*1024 || !valid) throw new Protocol();

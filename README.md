@@ -591,8 +591,9 @@ conectadas al mismo disco. Es una aplicación **independiente** del simulador Ja
 | FS-F01–F06 | ✅ integrado | base: disco, asignación, directorios, seguridad, runtime |
 | FS-F07 | ✅ integrado (PR #90) | `format` `help` `clear` `exit` `whoami` `pwd` `cd` `su` `passwd` `useradd` `groupadd` |
 | FS-F08 | ✅ integrado (PR #91) | `mkdir` `touch` `ls` `rm` `mv` `whereis` |
-| FS-F09 | 🔄 en rama `feature/fs-links-permissions` | `ln` `chmod` `chown` `chgrp` |
-| FS-F10–F12 | ⏳ pendiente | `cat` `less` `note` `viewFilesOpen` `infoFS` `viewFCB` `inspectFS` |
+| FS-F09 | ✅ integrado (PR #92) | `ln` `chmod` `chown` `chgrp` |
+| FS-F10 | 🔄 en rama `feature/fs-file-access` | `cat` `less` `viewFilesOpen` |
+| FS-F11–F12 | ⏳ pendiente | `note` `infoFS` `viewFCB` `inspectFS` |
 
 ## Generar la distribución
 
@@ -718,7 +719,7 @@ y `help <comando>` muestra su sintaxis.
 Cómo se comportan los links:
 
 - `ls` muestra el link mismo con su destino: `l  ... atajo -> a.txt`.
-- `chmod` (y en el futuro `cat`, `less`, `note`) **siguen** el link y actúan sobre el archivo destino.
+- `chmod`, `cat` y `less` (y en el futuro `note`) **siguen** el link y actúan sobre el archivo destino.
 - `rm`, `mv`, `chown`, `chgrp` y `whereis` actúan sobre el **link**; borrar un link nunca borra el destino.
 - `cd` a un link es "tipo inválido": los links solo apuntan a archivos, nunca a directorios.
 - Si el destino se borra o renombra, el link queda **colgante** ("el link apunta a un recurso que
@@ -726,6 +727,33 @@ Cómo se comportan los links:
   dan "demasiados links encadenados".
 - Al seguir un link se revisan los permisos de **quien lo usa** sobre toda la ruta del destino;
   el modo `77` del link es solo informativo.
+
+### Lectura y archivos abiertos (FS-F10)
+
+| Comando | Quién | Qué hace | Ejemplos |
+|---|---|---|---|
+| `cat ruta` | r en el archivo, x en la ruta | Muestra el archivo completo como texto UTF-8. Lo abre en modo lectura y lo cierra al terminar, también si falla | `cat notas.txt`, `cat /user/ana/docs/atajo` |
+| `less ruta` | r en el archivo, x en la ruta | Lector a pantalla completa: `↑` `↓` línea, `PgUp` `PgDn` página, `Home` `End`, `q` sale. El archivo queda abierto hasta `q` | `less notas.txt` |
+| `viewFilesOpen` | todos (detalle: root) | Cantidad de archivos abiertos y de handles en **todas** las terminales. Root ve además sesión, usuario, modo, hora y ruta actual de cada uno | `viewFilesOpen` |
+
+Cómo funcionan:
+
+- Varias terminales pueden leer el mismo archivo a la vez (varios `READ`). Una escritura
+  (`WRITE`, la usará `note` en FS-F11) excluye a todos: se rechaza de inmediato con *el recurso
+  está abierto por una sesión*, sin esperar.
+- Mientras un archivo está abierto, `rm` lo rechaza (incluso para root); `mv` sí funciona y
+  el lector sigue leyendo el mismo archivo con su nombre nuevo.
+- `less` pide el archivo en bloques de 64 KiB a medida que se avanza, y **cada bloque vuelve a
+  revisar los permisos**: si el dueño quita la lectura, `less` muestra *acceso denegado* y solo
+  permite salir con `q`.
+- `cat` de un directorio es *tipo inválido*; de un link colgante, *el link apunta a un recurso
+  que ya no existe*. Los bytes UTF-8 inválidos se muestran como `�` y los caracteres de
+  control se neutralizan; el contenido guardado no cambia.
+- Si la terminal se cierra o se cae con un archivo abierto, el runtime libera su handle.
+- En la consola de un IDE (terminal básica) `less` funciona por líneas: Enter avanza una página
+  y `q` + Enter sale.
+- Hasta FS-F11 (`note`) no hay comando para escribir contenido: `touch` crea archivos vacíos,
+  así que `cat` muestra *(archivo vacío)*. Las pruebas automáticas usan archivos con contenido.
 
 Reglas generales:
 
@@ -762,7 +790,7 @@ comparte). Al hacer `exit` en la última, el runtime guarda, borra ese archivo y
 **Automático** (desde la raíz del repositorio):
 
 ```powershell
-.\mvnw.cmd "-Dtest=OperationalFileSystemTest,RuntimeServerTest,CommandLineTest" test   # unitarias del FS
+.\mvnw.cmd "-Dtest=OperationalFileSystemTest,RuntimeServerTest,CommandLineTest,PagerTest" test   # unitarias del FS
 .\mvnw.cmd --batch-mode --no-transfer-progress "-Dit.test=RuntimeIT" verify            # JVMs reales
 .\mvnw.cmd --batch-mode --no-transfer-progress verify                                  # suite completa
 ```
@@ -781,7 +809,12 @@ comparte). Al hacer `exit` en la última, el runtime guarda, borra ese archivo y
 10. A: `su beto` → `ln /user/ana/docs/a.txt /user/beto/ref` funciona (r por el grupo `users`). `chmod 60 /user/ana/docs/a.txt` → *acceso denegado* (no es el dueño).
 11. A: `su` (root) → `groupadd dev` → `chgrp dev /user/ana` funciona; `chgrp dev /user` → *recurso protegido*; `chown -R beto /user/ana` → *recurso protegido*; `chown beto /user/ana/docs/atajo` cambia solo el link.
 12. B (ana): `rm a.txt` → `ls` sigue mostrando `atajo`; `chmod 60 atajo` → *el link apunta a un recurso que ya no existe*.
-13. `exit` en ambas → `prueba.fs.runtime` desaparece. Volver a montar y `ls -R /user/ana`: todo persiste.
+13. B (ana): `cd /user/ana` → `touch nota.txt` → `cat nota.txt` → *(archivo vacío)*. `cat docs` → *tipo inválido*.
+14. A (root): `chgrp users /user/ana` (en el paso 11 quedó en `dev` y beto no podría entrar). B (ana): `chmod 64 nota.txt` → `less nota.txt` (queda abierto).
+15. A (root): `viewFilesOpen` → `Archivos abiertos: 1  (handles: 1)` y la fila de ana con `READ`. `rm /user/ana/nota.txt` → *el recurso está abierto por una sesión*.
+16. Terminal C: `java myFileSystem prueba.fs` como `beto` → `less /user/ana/nota.txt` (dos lectores a la vez). A: `viewFilesOpen` → `1 (handles: 2)`.
+17. `q` en B y en C. C (beto): `viewFilesOpen` muestra solo los totales. A: `viewFilesOpen` → `0 (handles: 0)` y `rm /user/ana/nota.txt` funciona.
+18. `exit` en todas → `prueba.fs.runtime` desaparece. Volver a montar y `ls -R /user/ana`: todo persiste.
 
 ---
 

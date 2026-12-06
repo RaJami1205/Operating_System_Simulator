@@ -523,6 +523,60 @@ public final class RuntimeClient implements AutoCloseable {
         return used(b);
     }
 
+    // ---- FS-F10 file access ------------------------------------------------------------
+
+    /** Opens a regular file (following a final link) with a READ handle; the session enters READER. */
+    public UUID openRead(String path) throws IOException {
+        return uuid(ByteBuffer.wrap(request(OPEN_READ,pathPayload(path),OPENED)));
+    }
+
+    /** Returns up to length bytes from offset; fewer than requested means the end of the file. */
+    public byte[] readRange(UUID handle,long offset,int length) throws IOException {
+        if(length<1 || length>MAX_READ) throw new IllegalArgumentException("Invalid read length");
+        var b=ByteBuffer.allocate(28);
+        uuid(b,handle);
+        b.putLong(offset).putInt(length);
+        byte[] data=request(READ_RANGE,b.array(),DATA);
+        if(data.length>length) throw new Protocol();
+        return data;
+    }
+
+    /** Releases the handle; the session returns to COMMAND. */
+    public void closeFile(UUID handle) throws IOException {
+        var b=ByteBuffer.allocate(16);
+        uuid(b,handle);
+        request(CLOSE,b.array(),OK);
+    }
+
+    /** One handle of the Open File Table; only root receives these details. */
+    public record OpenFile(UUID session,boolean write,String username,String path,long opened) {}
+    public record OpenFiles(int files,int handles,List<OpenFile> detail) {}
+
+    public OpenFiles openFiles() throws IOException {
+        return decodeOpenFiles(request(FILES_OPEN,EMPTY,OPEN_FILES));
+    }
+
+    static OpenFiles decodeOpenFiles(byte[] data) throws IOException {
+        var b=ByteBuffer.wrap(data);
+        int files=b.getInt();
+        int handles=b.getInt();
+        int count=b.getInt();
+        if(files<0 || handles<files || count<0 || count>handles) throw new Protocol();
+        var detail=new ArrayList<OpenFile>();
+        for(int i=0;i<count;i++) {
+            if(b.remaining()<17) throw new Protocol();
+            UUID session=uuid(b);
+            int write=Byte.toUnsignedInt(b.get());
+            if(write>1) throw new Protocol();
+            String username=text(b,MAX_NAME);
+            String path=text(b,MAX_PATH);
+            if(b.remaining()<8) throw new Protocol();
+            detail.add(new OpenFile(session,write==1,username,path,b.getLong()));
+        }
+        end(b);
+        return new OpenFiles(files,handles,detail);
+    }
+
     private static byte[] pathPayload(String path) throws IOException {
         var b=ByteBuffer.allocate(2+MAX_PATH);
         putText(b,CharBuffer.wrap(path),MAX_PATH);

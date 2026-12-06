@@ -159,9 +159,11 @@ final class RuntimeServer implements AutoCloseable {
     private static boolean permitted(State state,int t) {
         if(t==EXIT) return true;
         if(state==State.UNAUTHENTICATED) return t==LOGIN;
+        if(state==State.READER) return t==READ_RANGE || t==CLOSE;
         if(state!=State.COMMAND) return false;
         return t==GET_SESSION || t==SET_CWD || t==SWITCH_IDENTITY
                 || t==GET_PROFILE || t==USERADD || t==GROUPADD || t==PASSWD
+                || t==OPEN_READ || t==FILES_OPEN
                 || resourceOperation(t);
     }
     private static boolean resourceOperation(int type) {
@@ -178,6 +180,10 @@ final class RuntimeServer implements AutoCloseable {
         if(requestType==GET_PROFILE) return PROFILE;
         if(requestType==LIST) return LISTING;
         if(requestType==WHEREIS) return MATCHES;
+        if(requestType==OPEN_READ) return OPENED;
+        if(requestType==READ_RANGE) return DATA;
+        if(requestType==CLOSE) return OK;
+        if(requestType==FILES_OPEN) return OPEN_FILES;
         return SESSION;
     }
     /** Validates the session under the Runtime lock and returns its Actor; the KDF then runs unlocked. */
@@ -270,6 +276,8 @@ final class RuntimeServer implements AutoCloseable {
                 return EMPTY;
             } else if(resourceOperation(type)) {
                 return runResourceOperation(s,type,b);
+            } else if(type==OPEN_READ || type==READ_RANGE || type==CLOSE || type==FILES_OPEN) {
+                return runFileAccess(s,type,b);
             } else end(b);
             if(type==GET_PROFILE) return profile(s);
             return type==EXIT ? EMPTY : s.snapshot();
@@ -348,6 +356,69 @@ final class RuntimeServer implements AutoCloseable {
             }
             default -> throw new Protocol();
         }
+    }
+    /** Runs under the Runtime lock: the handle, the session state and the storage read stay consistent. */
+    private byte[] runFileAccess(Session s,int type,ByteBuffer b) throws IOException {
+        switch(type) {
+            case OPEN_READ -> {
+                String path=text(b,MAX_PATH);
+                end(b);
+                var handle=acquire(s,path,false);
+                s.state=State.READER;
+                var reply=ByteBuffer.allocate(16);
+                uuid(reply,handle.id());
+                return reply.array();
+            }
+            case READ_RANGE -> {
+                var handle=lookup(s,uuid(b));
+                long offset=b.getLong();
+                int length=b.getInt();
+                end(b);
+                if(length<1 || length>MAX_READ) throw new Protocol();
+                return fs.readOpened(s.actor,handle.fcb(),offset,length);
+            }
+            case CLOSE -> {
+                var handle=lookup(s,uuid(b));
+                end(b);
+                handles.remove(handle.id());
+                s.state=State.COMMAND;
+                return EMPTY;
+            }
+            case FILES_OPEN -> {
+                end(b);
+                return encodeOpenFiles(openFiles(s));
+            }
+            default -> throw new Protocol();
+        }
+    }
+    /** Global counts for every authenticated caller; per-handle detail only for root. */
+    private RuntimeClient.OpenFiles openFiles(Session s) throws IOException {
+        int distinctFiles=(int)handles.values().stream().map(Handle::fcb).distinct().count();
+        var detail=new ArrayList<RuntimeClient.OpenFile>();
+        if(s.actor.uid()==0) {
+            var ordered=new ArrayList<>(handles.values());
+            ordered.sort(Comparator.comparing(Handle::opened).thenComparing(Handle::id));
+            for(var handle:ordered) {
+                var view=fs.openFile(s.actor,handle.uid(),handle.fcb());
+                detail.add(new RuntimeClient.OpenFile(handle.session(),handle.write(),view.username(),view.path(),
+                        handle.opened().toEpochMilli()));
+            }
+        }
+        return new RuntimeClient.OpenFiles(distinctFiles,handles.size(),detail);
+    }
+    // u32 distinct files, u32 handles, u32 count, then per handle: session UUID, u8 write, username,
+    // current path, opened epoch millis i64
+    static byte[] encodeOpenFiles(RuntimeClient.OpenFiles view) throws IOException {
+        var b=ByteBuffer.allocate(12+view.detail().size()*(16+1+2+MAX_NAME+2+MAX_PATH+8));
+        b.putInt(view.files()).putInt(view.handles()).putInt(view.detail().size());
+        for(var item:view.detail()) {
+            uuid(b,item.session());
+            b.put((byte)(item.write() ? 1 : 0));
+            putText(b,CharBuffer.wrap(item.username()),MAX_NAME);
+            putText(b,CharBuffer.wrap(item.path()),MAX_PATH);
+            b.putLong(item.opened());
+        }
+        return used(b);
     }
     private static boolean recursiveFlag(ByteBuffer b) throws Protocol {
         if(!b.hasRemaining()) throw new Protocol();

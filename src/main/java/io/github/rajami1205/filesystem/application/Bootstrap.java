@@ -1,3 +1,7 @@
+/*
+ * Define OSFB y OSFR, los registros del pipe privado de arranque. Separa la entrega inicial de
+ * credenciales del transporte OSIP de una Session.
+ */
 package io.github.rajami1205.filesystem.application;
 
 import io.github.rajami1205.filesystem.model.disk.DiskGeometry;
@@ -7,7 +11,15 @@ import java.util.*;
 import static io.github.rajami1205.filesystem.application.RuntimeWire.*;
 
 record Bootstrap(DiskGeometry geometry,String volume,char[] password,char[] confirmation) implements AutoCloseable {
+    /** Borra los secretos recibidos en el intercambio privado. */
     public void close() { Arrays.fill(password,'\0'); Arrays.fill(confirmation,'\0'); }
+    /**
+     * Lee y valida la solicitud de bootstrap desde el pipe.
+     *
+     * @param in stream de entrada
+     * @return solicitud privada de formato
+     * @throws IOException si falla la operación de entrada o salida
+     */
     static Bootstrap read(InputStream in) throws IOException {
         byte[] bytes=in.readNBytes(4097);
         try {
@@ -23,6 +35,12 @@ record Bootstrap(DiskGeometry geometry,String volume,char[] password,char[] conf
             } catch(IOException e) { Arrays.fill(password,'\0'); throw e; }
         } finally { Arrays.fill(bytes,(byte)0); }
     }
+    /**
+     * Escribe la solicitud inicial en el pipe privado.
+     *
+     * @param out destino de escritura
+     * @throws IOException si falla la operación de entrada o salida
+     */
     void write(OutputStream out) throws IOException {
         var b=ByteBuffer.allocate(4096);
         try {
@@ -34,10 +52,23 @@ record Bootstrap(DiskGeometry geometry,String volume,char[] password,char[] conf
     }
     static final UUID ZERO=new UUID(0,0);
     record Result(int code, UUID disk, UUID instance) {
+        /**
+         * Escribe el resultado del bootstrap para el cliente.
+         *
+         * @param out destino de escritura
+         * @throws IOException si falla la operación de entrada o salida
+         */
         void write(OutputStream out) throws IOException {
             var b=ByteBuffer.allocate(39).putInt(0x4f534652).putShort((short)1).put((byte)code);
             uuid(b,disk); uuid(b,instance); out.write(b.array()); out.flush();
         }
+        /**
+         * Decodifica el resultado enviado por el candidato.
+         *
+         * @param in stream de entrada
+         * @return resultado del intercambio
+         * @throws IOException si falla la operación de entrada o salida
+         */
         static Result read(InputStream in) throws IOException {
             byte[] bytes=in.readNBytes(40);
             if(bytes.length!=39) throw new Protocol();

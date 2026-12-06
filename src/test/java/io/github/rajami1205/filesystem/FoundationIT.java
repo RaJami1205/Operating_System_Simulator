@@ -1,3 +1,7 @@
+/*
+ * Verifica el launcher de la Thin Distribution extraída y la independencia de paquetes compilados.
+ * Ejercita Sessions y comandos desde procesos externos.
+ */
 package io.github.rajami1205.filesystem;
 
 import java.io.File;
@@ -22,6 +26,11 @@ import static org.junit.jupiter.api.Assertions.*;
 class FoundationIT {
     @TempDir Path dir;
 
+    /**
+     * Comprueba el launcher usando exclusivamente la distribución extraída.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void extractedLauncherWorksWithOnlyDistributedFiles() throws Exception {
         extractDistribution();
         String unmounted = launch(0, "help\nexit\n");
@@ -35,6 +44,11 @@ class FoundationIT {
         assertTrue(launch(2, "", "a", "b").contains("Uso:"));
     }
 
+    /**
+     * Verifica formato, montaje y aislamiento entre Sessions del shell.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void shellFormatsMountsAndKeepsSessionsIndependent() throws Exception {
         extractDistribution();
         String formatSession = launch(0, String.join("\n",
@@ -76,6 +90,11 @@ class FoundationIT {
         assertFalse(Files.exists(dir.resolve("vol.fs.runtime")));
     }
 
+    /**
+     * Comprueba inspección distribuida y conservación del lector en EOF.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void extractedInspectionAndReaderAtEof() throws Exception {
         extractDistribution();
         String initial = launch(0,String.join("\n","format","audit.fs","Audit","1","512","privatePw","privatePw","S",
@@ -101,10 +120,21 @@ class FoundationIT {
         awaitDiskReleased(dir.resolve("audit.fs"));
     }
 
+    /**
+     * Espera la salida del lector de prueba.
+     *
+     * @param reader proceso lector cuya terminación se comprueba
+     * @throws InterruptedException si se interrumpe la espera
+     */
     private static void terminatedReader(Process reader) throws InterruptedException {
         assertTrue(reader.waitFor(30,TimeUnit.SECONDS));
     }
 
+    /**
+     * Extrae la Thin Distribution.
+     *
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private void extractDistribution() throws IOException {
         Set<String> allowed = new HashSet<>(Set.of("myFileSystem.class", "README.md", "setup.ps1", "LICENSE-JLine.txt",
                 "lib/jline-terminal-3.30.6.jar", "lib/jline-terminal-ffm-3.30.6.jar", "lib/jline-native-3.30.6.jar",
@@ -128,7 +158,15 @@ class FoundationIT {
         }
     }
 
-    /** Starts the extracted launcher with only the distributed classpath; stdout and stderr go to one file. */
+    /**
+     * Inicia la JVM del launcher para el escenario. Inicia el launcher con sólo el Classpath
+     * distribuido y reúne stdout y stderr en un archivo.
+     *
+     * @param output destino de la salida del proceso
+     * @param args argumentos de la llamada
+     * @return proceso hijo
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private Process start(Path output, String... args) throws IOException {
         var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "--enable-native-access=ALL-UNNAMED", "myFileSystem"));
@@ -138,7 +176,16 @@ class FoundationIT {
         return builder.redirectOutput(output.toFile()).start();
     }
 
-    /** Runs the launcher with a scripted stdin, closed at the end, and returns its combined output. */
+    /**
+     * Ejecuta el launcher y verifica su salida. Ejecuta el launcher con stdin programada, la cierra
+     * al terminar y devuelve la salida combinada.
+     *
+     * @param expectedExit código de salida esperado
+     * @param input entrada que se suministra
+     * @param args argumentos de la llamada
+     * @return salida combinada del launcher
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     private String launch(int expectedExit, String input, String... args) throws Exception {
         Path output = dir.resolve("launch.txt");
         Process process = start(output, args);
@@ -155,11 +202,25 @@ class FoundationIT {
         }
     }
 
+    /**
+     * Envía la entrada al proceso.
+     *
+     * @param stdin entrada estándar del proceso
+     * @param text texto que se procesa
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private static void send(OutputStream stdin, String text) throws IOException {
         stdin.write(text.getBytes(StandardCharsets.UTF_8));
         stdin.flush();
     }
 
+    /**
+     * Espera el texto esperado en la salida.
+     *
+     * @param output destino de la salida del proceso
+     * @param expected valor esperado
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     private static void awaitOutput(Path output, String expected) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         while (System.nanoTime() < deadline) {
@@ -169,7 +230,13 @@ class FoundationIT {
         fail("Missing output: " + expected + "\n" + Files.readString(output, StandardCharsets.ISO_8859_1));
     }
 
-    /** The owner JVM releases the whole-file lock after the last session; a free lock proves its shutdown. */
+    /**
+     * Espera la liberación del FileLock. Tras la última Session, un FileLock disponible demuestra que
+     * el propietario liberó la imagen.
+     *
+     * @param disk imagen del Virtual Disk
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     private static void awaitDiskReleased(Path disk) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (System.nanoTime() < deadline) {
@@ -185,6 +252,7 @@ class FoundationIT {
         fail("Disk still owned: " + disk);
     }
 
+    /** Verifica independencia bidireccional de los paquetes compilados. */
     @Test void compiledPackagesRemainIndependent() {
         var writer = new java.io.StringWriter();
         var printer = new java.io.PrintWriter(writer);

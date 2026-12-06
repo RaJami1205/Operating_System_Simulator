@@ -1,3 +1,7 @@
+/*
+ * Contrasta FCB e índices con golden bytes y verifica las reglas de asignación y liberación por
+ * lotes.
+ */
 package io.github.rajami1205.filesystem.infrastructure.disk;
 
 import io.github.rajami1205.filesystem.model.disk.*;
@@ -8,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class StorageCodecTest {
     private final DiskGeometry g = new DiskGeometry(1 << 20, 512);
 
+    /** Contrasta registros activos y libres con golden bytes. */
     @Test void activeAndFreeGoldenBytes() {
         byte[] golden = new byte[128];
         byte[] prefix = HexFormat.of().parseHex(
@@ -32,6 +37,7 @@ class StorageCodecTest {
         assertThrows(IllegalArgumentException.class, () -> StorageCodec.readFcb(encoded, 0, g, 0));
     }
 
+    /** Verifica golden bytes del índice y rechazo de campos inválidos. */
     @Test void indexGoldenBytesAndMalformedFields() {
         byte[] golden = new byte[512];
         Arrays.fill(golden, (byte) -1);
@@ -49,6 +55,7 @@ class StorageCodecTest {
         }
     }
 
+    /** Comprueba asignación y liberación de lotes completos. */
     @Test void completeAllocationAndReleaseBatches() {
         var empty = AllocationBitmap.initial(g);
         int first = g.firstAllocatable();

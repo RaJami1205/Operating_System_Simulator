@@ -1,3 +1,7 @@
+/*
+ * Implementa note sobre un buffer local y un WRITE handle. Coordina edición en pantalla o por
+ * líneas y confirmación de guardado.
+ */
 package io.github.rajami1205.filesystem.presentation;
 
 import io.github.rajami1205.filesystem.application.RuntimeClient;
@@ -14,20 +18,26 @@ import org.jline.utils.AttributedStyle;
 import org.jline.utils.InfoCmp.Capability;
 
 /**
- * The note editor. The text lives only in this client's memory until Ctrl+X → S sends it whole; the
- * Runtime then replaces the file atomically. A refused save keeps the buffer, so the user can retry,
- * keep editing or discard. A lost response escapes as an IOException: its outcome is unknown.
+ * Editor de note. Ctrl+X y S envían el buffer local completo para reemplazo atómico. Un rechazo
+ * permite reintentar, editar o descartar. Perder la respuesta deja el resultado desconocido.
  */
 final class Editor {
     @FunctionalInterface
-    interface Store { void save(byte[] content) throws IOException; }
+    interface Store {
+        /**
+         * Entrega el contenido editado al destino de guardado.
+         *
+         * @param content contenido del recurso en bytes
+         * @throws IOException si falla la operación de entrada o salida
+         */
+        void save(byte[] content) throws IOException; }
 
     enum Result { SAVED, DISCARDED, UNCHANGED }
 
     private enum Key { UP, DOWN, LEFT, RIGHT, HOME, END, PAGE_UP, PAGE_DOWN, BACKSPACE, DELETE, ENTER, TAB,
         EXIT, INTERRUPT, ESCAPE, TEXT }
 
-    /** Same limit the Runtime enforces on SAVE. */
+    /** Mismo límite que aplica el Runtime a SAVE. */
     static final int MAX_BYTES = 1024 * 1024;
     private static final String TAB = "    ";
     private static final String END_OF_INPUT = ":x";
@@ -40,6 +50,15 @@ final class Editor {
     private final TextBuffer buffer;
     private String notice;
 
+    /**
+     * Vincula el terminal y el almacenamiento del documento.
+     *
+     * @param terminal terminal de la Session
+     * @param title título visible
+     * @param original contenido inicial
+     * @param store destino del guardado
+     * @param input entrada que se suministra
+     */
     Editor(Terminal terminal, String title, String original, Store store, Pager.LineInput input) {
         this.terminal = terminal;
         this.title = title;
@@ -49,6 +68,12 @@ final class Editor {
         this.buffer = new TextBuffer(original);
     }
 
+    /**
+     * Selecciona el modo de edición apropiado para el terminal.
+     *
+     * @return resultado del intercambio
+     * @throws IOException si falla la operación de entrada o salida
+     */
     Result run() throws IOException {
         if (terminal.getType().startsWith(Terminal.TYPE_DUMB)) {
             return runLineMode();
@@ -56,7 +81,14 @@ final class Editor {
         return runFullScreen();
     }
 
-    /** Sends the text. Returns false, with a notice, when it was refused and nothing changed. */
+    /**
+     * Intenta guardar el contenido y comunica el resultado al usuario. Un rechazo conserva el
+     * documento y devuelve false con un aviso.
+     *
+     * @param text texto que se procesa
+     * @return true si se confirmó el guardado
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private boolean trySave(String text) throws IOException {
         byte[] content = text.getBytes(StandardCharsets.UTF_8);
         if (content.length > MAX_BYTES) {
@@ -72,8 +104,14 @@ final class Editor {
         }
     }
 
-    // ---- Full screen ---------------------------------------------------------------------
+    // Pantalla completa.
 
+    /**
+     * Procesa las teclas de edición y restaura el terminal al salir.
+     *
+     * @return resultado del intercambio
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private Result runFullScreen() throws IOException {
         Attributes saved = terminal.enterRawMode();
         terminal.puts(Capability.enter_ca_mode);
@@ -85,7 +123,7 @@ final class Editor {
             int left = 0;
             boolean asking = false;
             while (true) {
-                // shortcut: a resize is applied on the next key press; add a WINCH handler if it must be instant.
+                // El nuevo tamaño se aplica al recibir la siguiente tecla.
                 int width = Math.max(1, terminal.getWidth());
                 int page = Math.max(1, terminal.getHeight() - 1);
                 top = Math.clamp(top, Math.max(0, buffer.row() - page + 1), buffer.row());
@@ -94,7 +132,7 @@ final class Editor {
                 render(top, left, page, width, asking);
                 Key key = reader.readBinding(keys);
                 if (key == null) {
-                    // The terminal closed: unsaved edits are discarded and the handle is released.
+                    // Cerrar el terminal descarta las ediciones pendientes y permite liberar el handle.
                     throw new EndOfFileException();
                 }
                 String typed = reader.getLastBinding();
@@ -133,7 +171,7 @@ final class Editor {
                     case ENTER -> { if (!buffer.newline()) notice = "Límite de 1 MiB"; }
                     case TAB -> { if (!buffer.insert(TAB)) notice = "Límite de 1 MiB"; }
                     case TEXT -> {
-                        // Unknown escape sequences and other control keys are ignored, never inserted.
+                        // Se ignoran secuencias desconocidas y teclas de control sin insertarlas.
                         if (typed.chars().noneMatch(Character::isISOControl)) {
                             if (!buffer.insert(typed)) notice = "Límite de 1 MiB";
                         }
@@ -149,11 +187,27 @@ final class Editor {
         }
     }
 
-    /** Screen columns before the cursor; control characters are shown as one '?' each. */
+    /**
+     * Calcula la columna visible del cursor. Los controles ocupan una columna visible como signo de
+     * interrogación.
+     *
+     * @param line línea de entrada
+     * @param column columna del cursor
+     * @return número de columnas visibles antes del cursor
+     */
     private static int displayColumn(String line, int column) {
         return new AttributedString(Shell.sanitize(line.substring(0, column))).columnLength();
     }
 
+    /**
+     * Dibuja el área visible del documento y el estado.
+     *
+     * @param top primera fila visible
+     * @param left primera columna visible
+     * @param page página solicitada
+     * @param width anchura del elemento
+     * @param asking indica si se espera confirmación
+     */
     private void render(int top, int left, int page, int width, boolean asking) {
         PrintWriter out = terminal.writer();
         terminal.puts(Capability.clear_screen);
@@ -165,7 +219,7 @@ final class Editor {
             } else {
                 out.print("~");
             }
-            // Raw mode may disable output post-processing, so return the carriage explicitly.
+            // Raw Mode puede desactivar el procesamiento de salida y exige retorno de carro explícito.
             out.print("\r\n");
         }
         String changed = buffer.text().equals(original) ? "" : " [modificado]";
@@ -183,6 +237,11 @@ final class Editor {
         terminal.flush();
     }
 
+    /**
+     * Construye las asociaciones de teclas del editor.
+     *
+     * @return asociaciones de teclas disponibles
+     */
     private KeyMap<Key> keyMap() {
         var keys = new KeyMap<Key>();
         bind(keys, Key.UP, Capability.key_up, "\033[A", "\033OA");
@@ -200,14 +259,22 @@ final class Editor {
         keys.bind(Key.EXIT, KeyMap.ctrl('X'));
         keys.bind(Key.INTERRUPT, KeyMap.ctrl('C'));
         keys.bind(Key.ESCAPE, KeyMap.esc());
-        // Anything without a binding (letters, accents, emoji, unknown sequences) arrives as TEXT.
+        // Las secuencias sin asociación llegan como TEXT, incluidos acentos y emoji.
         keys.setNomatch(Key.TEXT);
         keys.setUnicode(Key.TEXT);
         keys.setAmbiguousTimeout(100);
         return keys;
     }
 
-    /** Binds the terminal's own sequence for the key plus the common ANSI ones. */
+    /**
+     * Asocia la acción con las secuencias disponibles. Asocia la secuencia propia del terminal y las
+     * alternativas ANSI habituales.
+     *
+     * @param keys asociaciones de teclas
+     * @param key nombre del campo
+     * @param capability capacidad del terminal para la tecla
+     * @param sequences secuencias de entrada alternativas
+     */
     private void bind(KeyMap<Key> keys, Key key, Capability capability, String... sequences) {
         String fromTerminal = KeyMap.key(terminal, capability);
         if (fromTerminal != null && !fromTerminal.isEmpty()) {
@@ -216,9 +283,15 @@ final class Editor {
         keys.bind(key, sequences);
     }
 
-    // ---- Line mode (IDE console, redirected input) ---------------------------------------
+    // Modo de líneas para consolas o entrada redirigida.
 
-    /** Without a real terminal there are no keys: the typed lines replace the whole content. */
+    /**
+     * Recoge líneas completas y permite confirmar el reemplazo. Las líneas introducidas reemplazan el
+     * contenido completo.
+     *
+     * @return resultado del intercambio
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private Result runLineMode() throws IOException {
         PrintWriter out = terminal.writer();
         if (original.isEmpty()) {

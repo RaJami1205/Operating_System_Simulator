@@ -1,3 +1,7 @@
+/*
+ * Construye la vista de entradas y FCB utilizada por IndexedStorage. Resuelve rutas virtuales y
+ * valida el árbol candidato bajo la exclusión de la operación.
+ */
 package io.github.rajami1205.filesystem.application;
 
 import io.github.rajami1205.filesystem.infrastructure.disk.DirectoryCodec;
@@ -11,26 +15,36 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 
-/** Operation-local structural view, built under IndexedStorage exclusion. */
+/** Vista estructural de una operación, construida bajo la exclusión de IndexedStorage. */
 final class DirectoryHierarchy {
     enum Mode { FOLLOW_FINAL_LINK, NO_FOLLOW_FINAL_LINK, RESOLVE_PARENT }
     record Resolution(Fcb resource, String finalName) {}
     private record Visit(int id, int pathBytes) {}
 
-    /** Most links one resolution may follow before it is reported as a loop. */
+    /** Límite de links que puede seguir una resolución antes de declarar un ciclo. */
     static final int MAX_LINK_RESOLUTIONS = 40;
 
     final Fcb[] records;
     private final Map<Integer, List<DirectoryEntry>> directories = new HashMap<>();
     private final Map<Integer, String> linkTargets = new HashMap<>();
 
+    /**
+     * Asocia el acceso al contenido con la geometría del árbol.
+     *
+     * @param layout acceso a la tabla FCB y las cadenas de índices
+     * @param g geometría del Virtual Disk
+     * @param bitmap mapa de asignación de los bloques globales
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalStateException si el estado actual impide completar la operación
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     DirectoryHierarchy(IndexedLayout layout, DiskGeometry g, AllocationBitmap bitmap) throws IOException {
         records = layout.records();
         if (records[0] == null) throw new IllegalStateException("Directory hierarchy has no initialized root");
         if (records[0].group() != 1)
             throw new IllegalArgumentException("Invalid root attributes");
-        // Decode only reachable directories. Even malformed trees cannot retain more than
-        // one valid incoming entry per slot before a duplicate or invalid reference is found.
+        // Sólo se decodifican directorios alcanzables. Incluso con un árbol corrupto se detecta
+        // la referencia inválida o duplicada antes de retener más de una entrada válida por slot.
         var directoryBlocks = new BitSet();
         walk(dir -> {
             int length = DirectoryCodec.checkedSize(dir.size(), g);
@@ -39,7 +53,7 @@ final class DirectoryHierarchy {
             directories.put(dir.id(), entries);
             return entries;
         });
-        // Every active FCB is reachable here, so this decodes every link target exactly once.
+        // Aquí todo FCB activo es alcanzable y cada destino se decodifica una sola vez.
         for (Fcb fcb : records) {
             if (fcb == null || fcb.type() != Fcb.Type.SYMBOLIC_LINK) continue;
             if (fcb.size() < 1 || fcb.size() > 4096) throw new IllegalArgumentException("Invalid link size");
@@ -48,7 +62,14 @@ final class DirectoryHierarchy {
         }
     }
 
-    /** Decodes and stores a link payload: 1 to 4096 bytes of strict UTF-8. */
+    /**
+     * Configura la lectura del destino de un symbolic link. El payload del link debe contener entre 1
+     * y 4096 bytes de UTF-8 estricto.
+     *
+     * @param id identificador que se consulta
+     * @param content contenido del recurso en bytes
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     void setLinkTarget(int id, byte[] content) {
         if (content.length < 1 || content.length > 4096) throw new IllegalArgumentException("Invalid link size");
         try {
@@ -63,6 +84,13 @@ final class DirectoryHierarchy {
         }
     }
 
+    /**
+     * Obtiene el texto de destino almacenado en el link.
+     *
+     * @param id identificador que se consulta
+     * @return el texto de destino almacenado en el link
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     String linkTarget(int id) {
         String target = linkTargets.get(id);
         if (target == null) throw new IllegalArgumentException("Not a symbolic link");
@@ -70,10 +98,30 @@ final class DirectoryHierarchy {
     }
 
     @FunctionalInterface
-    private interface Entries { List<DirectoryEntry> of(Fcb directory) throws IOException; }
+    private interface Entries {
+        /**
+         * Proporciona las entradas del directorio al recorrido.
+         *
+         * @param directory directorio del recorrido
+         * @return entradas del directorio
+         * @throws IOException si falla la operación de entrada o salida
+         */
+        List<DirectoryEntry> of(Fcb directory) throws IOException; }
 
+    /**
+     * Valida las relaciones del árbol candidato antes de publicarlo.
+     *
+     * @throws IOException si falla la operación de entrada o salida
+     */
     void validateCandidate() throws IOException { walk(dir -> entries(dir.id())); }
 
+    /**
+     * Recorre el árbol comprobando entradas, padres y alcanzabilidad.
+     *
+     * @param source origen de la operación
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     private void walk(Entries source) throws IOException {
         var pending = new ArrayDeque<Visit>();
         var visited = new BitSet(records.length);
@@ -96,6 +144,14 @@ final class DirectoryHierarchy {
             if (fcb != null && !visited.get(fcb.id())) throw new IllegalArgumentException("Unreachable FCB");
     }
 
+    /**
+     * Calcula la longitud UTF-8 de la ruta del hijo.
+     *
+     * @param parentBytes longitud UTF-8 de la ruta del padre
+     * @param name nombre exacto que se procesa
+     * @return la longitud UTF-8 de la ruta del hijo
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     private static int childLength(int parentBytes, String name) {
         int prefix = parentBytes == 1 ? 1 : Math.addExact(parentBytes, 1);
         int bytes = Math.addExact(prefix, DirectoryEntry.utf8Length(name, 255));
@@ -103,22 +159,48 @@ final class DirectoryHierarchy {
         return bytes;
     }
 
+    /**
+     * Obtiene el FCB activo indicado.
+     *
+     * @param id identificador que se consulta
+     * @return FCB del recurso
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     Fcb active(int id) {
         if (id < 0 || id >= records.length || records[id] == null)
             throw new IllegalArgumentException("Invalid or free FCB");
         return records[id];
     }
 
+    /**
+     * Consulta las entradas del directorio cargadas en la vista estructural.
+     *
+     * @param id identificador que se consulta
+     * @return entradas del directorio
+     */
     List<DirectoryEntry> entries(int id) {
         requireDirectory(active(id));
         return directories.get(id);
     }
 
-    /** A link is never traversed as a directory: links may only point to regular files. */
+    /**
+     * Exige que el recurso sea un directorio. Los links sólo pueden apuntar a archivos regulares y no
+     * se atraviesan como directorios.
+     *
+     * @param fcb registro del recurso
+     * @throws InvalidType si el tipo impide continuar el recorrido
+     */
     private static void requireDirectory(Fcb fcb) {
         if (fcb.type() != Fcb.Type.DIRECTORY) throw new InvalidType();
     }
 
+    /**
+     * Incorpora un recurso y su entrada al árbol candidato.
+     *
+     * @param child identificador del FCB hijo
+     * @param entry entrada que participa en la operación
+     * @throws AlreadyExists si el nombre ya tiene una entrada
+     */
     void add(Fcb child, DirectoryEntry entry) {
         List<DirectoryEntry> siblings = entries(child.parent());
         childLength(DirectoryEntry.utf8Length(path(child.parent()), 4096), entry.name());
@@ -129,6 +211,14 @@ final class DirectoryHierarchy {
         if (child.type() == Fcb.Type.DIRECTORY) directories.put(child.id(), new ArrayList<>());
     }
 
+    /**
+     * Busca una entrada por nombre exacto.
+     *
+     * @param parent directorio padre
+     * @param name nombre exacto que se procesa
+     * @return entrada del directorio
+     * @throws MissingEntry si falta la entrada requerida
+     */
     DirectoryEntry lookup(int parent, String name) {
         DirectoryEntry.validateName(name);
         for (var entry : entries(parent)) if (entry.name().equals(name)) return entry;
@@ -136,24 +226,37 @@ final class DirectoryHierarchy {
     }
 
     static final class MissingEntry extends IllegalArgumentException {
+        /** Indica que falta la entrada solicitada. */
         MissingEntry() { super("Missing directory entry"); }
     }
     static final class InvalidType extends IllegalArgumentException {
+        /** Indica que el tipo del recurso impide el recorrido. */
         InvalidType() { super("Invalid resource type"); }
     }
     static final class AlreadyExists extends IllegalArgumentException {
+        /** Indica que el nombre ya está ocupado. */
         AlreadyExists() { super("Duplicate directory name"); }
     }
     static final class NotEmpty extends IllegalArgumentException {
+        /** Indica que el directorio todavía contiene entradas. */
         NotEmpty() { super("Nonempty directory"); }
     }
     static final class DanglingLink extends IllegalArgumentException {
+        /** Indica que ya no existe el destino del link. */
         DanglingLink() { super("Symbolic link target does not exist"); }
     }
     static final class LinkLoop extends IllegalArgumentException {
+        /** Indica un ciclo o exceso de resoluciones de links. */
         LinkLoop() { super("Too many symbolic link resolutions"); }
     }
 
+    /**
+     * Retira la entrada indicada conservando el orden restante.
+     *
+     * @param parent directorio padre
+     * @param entry entrada que participa en la operación
+     * @throws NotEmpty si el directorio contiene entradas
+     */
     void remove(int parent, DirectoryEntry entry) {
         Fcb child = active(entry.child());
         if (child.type() == Fcb.Type.DIRECTORY && !entries(child.id()).isEmpty())
@@ -164,7 +267,17 @@ final class DirectoryHierarchy {
         linkTargets.remove(child.id());
     }
 
-    /** Relinks an existing resource under moved.parent() with a new name; its FCB and content stay. */
+    /**
+     * Prepara el traslado de una entrada entre directorios. Vincula la entrada con su nuevo padre y
+     * nombre conservando FCB y contenido.
+     *
+     * @param oldParent padre anterior del recurso
+     * @param entry entrada que participa en la operación
+     * @param moved FCB trasladado
+     * @param name nombre exacto que se procesa
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     * @throws AlreadyExists si el nombre ya tiene una entrada
+     */
     void move(int oldParent, DirectoryEntry entry, Fcb moved, String name) {
         DirectoryEntry.validateName(name);
         Fcb ancestor = active(moved.parent());
@@ -181,6 +294,13 @@ final class DirectoryHierarchy {
         records[moved.id()] = moved;
     }
 
+    /**
+     * Reconstruye la ruta absoluta siguiendo las relaciones de parentesco.
+     *
+     * @param id identificador que se consulta
+     * @return la ruta absoluta siguiendo las relaciones de parentesco
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     String path(int id) {
         var names = new ArrayDeque<String>();
         var seen = new BitSet(records.length);
@@ -204,14 +324,42 @@ final class DirectoryHierarchy {
         return "/" + String.join("/", names);
     }
 
+    /**
+     * Resuelve la ruta desde root o el CWD indicado.
+     *
+     * @param cwd identificador del directorio de trabajo
+     * @param path ruta virtual del recurso
+     * @param mode modo aplicable a la operación
+     * @return recurso resuelto y nombre final cuando corresponde
+     */
     Resolution resolve(int cwd, String path, Mode mode) {
         return traverse(cwd, path, mode, null);
     }
 
+    /**
+     * Resuelve la ruta aplicando las comprobaciones de acceso del Actor.
+     *
+     * @param cwd identificador del directorio de trabajo
+     * @param path ruta virtual del recurso
+     * @param mode modo aplicable a la operación
+     * @param actor identidad autenticada del solicitante
+     * @return recurso resuelto y nombre final cuando corresponde
+     */
     Resolution resolveAuthorized(int cwd, String path, Mode mode, User actor) {
         return traverse(cwd, path, mode, Objects.requireNonNull(actor));
     }
 
+    /**
+     * Consume los componentes en orden y aplica el tratamiento del link final.
+     *
+     * @param cwd identificador del directorio de trabajo
+     * @param path ruta virtual del recurso
+     * @param mode modo aplicable a la operación
+     * @param actor identidad autenticada del solicitante
+     * @return recurso resuelto y nombre final cuando corresponde
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     * @throws SecurityException si el Actor carece del acceso requerido
+     */
     private Resolution traverse(int cwd, String path, Mode mode, User actor) {
         Objects.requireNonNull(mode);
         if (DirectoryEntry.utf8Length(path, 4096) == 0) throw new IllegalArgumentException("Empty path");
@@ -265,8 +413,16 @@ final class DirectoryHierarchy {
     }
 
     /**
-     * Follows a final link to the regular file it names. A relative target starts at the link's
-     * own directory, never at the caller's CWD, and each step applies the caller's traversal checks.
+     * Continúa la resolución a partir del destino del symbolic link. Resuelve el link final desde su
+     * propio directorio si el destino es relativo. Aplica los permisos de recorrido del Actor en cada
+     * paso.
+     *
+     * @param link symbolic link que se resuelve
+     * @param actor identidad autenticada del solicitante
+     * @return FCB del recurso
+     * @throws LinkLoop si la cadena de links contiene un ciclo o supera el límite
+     * @throws DanglingLink si falta el destino del symbolic link
+     * @throws InvalidType si el tipo impide continuar el recorrido
      */
     private Fcb follow(Fcb link, User actor) {
         var seen = new BitSet(records.length);
@@ -280,7 +436,7 @@ final class DirectoryHierarchy {
                 throw new DanglingLink();
             }
         }
-        // A target replaced by a directory after the link was created is rejected, not traversed.
+        // Si un directorio reemplazó al destino original, se rechaza el recorrido.
         if (current.type() != Fcb.Type.FILE) throw new InvalidType();
         return current;
     }

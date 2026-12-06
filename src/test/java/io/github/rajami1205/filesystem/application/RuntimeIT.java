@@ -1,3 +1,7 @@
+/*
+ * Ejercita el Runtime entre JVM independientes. Verifica propiedad del volumen, admisiones
+ * concurrentes, handles y cleanup del bootstrap.
+ */
 package io.github.rajami1205.filesystem.application;
 
 import io.github.rajami1205.filesystem.model.disk.DiskGeometry;
@@ -14,25 +18,54 @@ class RuntimeIT {
     @TempDir Path dir;
     final DiskGeometry geometry=new DiskGeometry(1<<20,512);
     final char[] pass={'p'};
+    /**
+     * Espera la terminación del proceso de prueba.
+     *
+     * @param p proceso cuya salida se espera
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     static void terminated(Process p) throws Exception {
         if(!p.waitFor(15,TimeUnit.SECONDS)) {
             p.destroyForcibly(); assertTrue(p.waitFor(5,TimeUnit.SECONDS)); fail("Child exceeded its lifetime");
         }
     }
+    /**
+     * Espera a que el propietario del volumen esté disponible.
+     *
+     * @param observed estado observado por el fixture
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     static void awaitOwner(ProcessHandle observed) throws Exception {
         observed.onExit().get(15,TimeUnit.SECONDS);
     }
     record Peer(Process process,BufferedReader output,PrintWriter input) implements AutoCloseable {
+        /**
+         * Lee una línea del proceso auxiliar.
+         *
+         * @return una línea del proceso auxiliar
+         * @throws Exception si falla la preparación o ejecución del escenario
+         */
         String line() throws Exception {
             var task=new FutureTask<String>(output::readLine);
             Thread.startVirtualThread(task);
             String value=task.get(35,TimeUnit.SECONDS); assertNotNull(value); return value;
         }
+        /**
+         * Cierra el cliente de prueba.
+         *
+         * @throws Exception si falla la preparación o ejecución del escenario
+         */
         public void close() throws Exception {
             input.close(); terminated(process); output.close();
         }
     }
     public static class ClientProcess {
+        /**
+         * Ejecuta el rol auxiliar en una JVM independiente.
+         *
+         * @param args argumentos de la llamada
+         * @throws Exception si falla la preparación o ejecución del escenario
+         */
         public static void main(String[] args) throws Exception {
             var input=new BufferedReader(new InputStreamReader(System.in));
             System.out.println("waiting");
@@ -51,13 +84,28 @@ class RuntimeIT {
             }
         }
     }
-    // Only the compiled driver lives outside the ZIP. Its child owner inherits the same classpath.
+    // Sólo el driver compilado queda fuera del ZIP. La JVM hija hereda el mismo Classpath.
+    /**
+     * Inicia el participante del escenario.
+     *
+     * @param path ruta de la imagen en el host
+     * @param distribution ruta de la distribución extraída
+     * @param driver proceso que dirige la prueba
+     * @return proceso participante en la prueba
+     * @throws IOException si falla la operación de entrada o salida
+     */
     Peer peer(Path path, Path distribution, Path driver) throws IOException {
         var p=new ProcessBuilder(Path.of(System.getProperty("java.home"),"bin","java").toString(),"-cp",
                 distribution+File.pathSeparator+driver,ClientProcess.class.getName(),path.toString())
                 .directory(distribution.toFile()).redirectError(ProcessBuilder.Redirect.INHERIT).start();
         return new Peer(p,p.inputReader(),new PrintWriter(p.outputWriter(),true));
     }
+    /**
+     * Inicia el proceso que dirige el escenario.
+     *
+     * @return ruta del archivo
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private Path driver() throws IOException {
         Path driver = Files.createDirectory(dir.resolve("driver"));
         String resource = ClientProcess.class.getName().replace('.','/')+".class";
@@ -66,6 +114,11 @@ class RuntimeIT {
         try (var in = ClientProcess.class.getResourceAsStream("/"+resource)) { Files.copy(in,destination); }
         return driver;
     }
+    /**
+     * Verifica que el cliente distribuido adquiere una imagen formateada.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void distributedClientAcquiresFormattedImage() throws Exception {
         Path distribution=Files.createDirectory(dir.resolve("dist"));
         extract(distribution);
@@ -84,10 +137,15 @@ class RuntimeIT {
         awaitOwner(owner);
         try(var ignored=OperationalFileSystem.mount(path)) {}
     }
+    /**
+     * Comprueba que clientes concurrentes comparten propietario hasta la última desconexión.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void competingClientJvmsShareOwnerUntilFinalDisconnect() throws Exception {
         Path path=dir.resolve("disco ü.fs");
         try(var ignored=OperationalFileSystem.format(path,geometry,"v",pass,pass)) {}
-        Files.write(Discovery.sidecar(path),new byte[]{0}); // Stale metadata may be replaced only by the lock winner.
+        Files.write(Discovery.sidecar(path),new byte[]{0}); // Sólo quien adquiere el FileLock puede reemplazar metadata obsoleta.
         ProcessHandle observed;
         Path distribution = Files.createDirectory(dir.resolve("extracted distribution"));
         extract(distribution);
@@ -111,6 +169,11 @@ class RuntimeIT {
         assertFalse(Files.exists(Discovery.sidecar(path)));
         try(var ignored=OperationalFileSystem.mount(path)) {}
     }
+    /**
+     * Verifica el conflicto de formato privado y el tratamiento de UUID duplicados.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void privateFormatConflictAndDuplicateDiskUuid() throws Exception {
         Path original=dir.resolve("a.fs"), copy=dir.resolve("b.fs");
         ProcessHandle owner;
@@ -146,6 +209,11 @@ class RuntimeIT {
         }
         awaitOwner(first); awaitOwner(second);
     }
+    /**
+     * Comprueba que los lectores comparten el archivo hasta cerrar o desconectarse.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void readersShareAFileAcrossClientsUntilTheyCloseOrDisconnect() throws Exception {
         Path path=dir.resolve("read.fs");
         byte[] content="hola\nmundo ü\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
@@ -167,7 +235,7 @@ class RuntimeIT {
             assertEquals(1,c.openFiles());
             assertEquals(RuntimeWire.FILE_IN_USE,assertThrows(RuntimeClient.Failure.class,()->c.remove("/f",false)).code);
             a.closeFile(first);
-            b.close(); // Abrupt transport loss: the Runtime releases the handle when it sees EOF.
+            b.close(); // Al detectar EOF por pérdida del transporte, el Runtime libera el handle.
             long limit=System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
             while(c.openFiles()!=0) {
                 assertTrue(System.nanoTime()<limit,"the disconnected reader kept its handle");
@@ -178,6 +246,11 @@ class RuntimeIT {
         }
         awaitOwner(owner);
     }
+    /**
+     * Verifica exclusión del editor, visibilidad y persistencia del guardado.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void editorSaveIsExclusiveVisibleToOtherClientsAndPersists() throws Exception {
         Path path=dir.resolve("note.fs");
         try(var fs=OperationalFileSystem.format(path,geometry,"v",pass,pass)) {
@@ -204,6 +277,11 @@ class RuntimeIT {
             assertArrayEquals(text,fs.read(root,0,"/n",0,text.length));
         }
     }
+    /**
+     * Comprueba que la imagen formateada sobrevive a un fallo de publicación.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void formattedImageSurvivesPublicationFailure() throws Exception {
         Path path=dir.resolve("v.fs");
         Files.createDirectory(Discovery.sidecar(path));
@@ -212,13 +290,18 @@ class RuntimeIT {
         try(var fs=OperationalFileSystem.mount(path)) { assertEquals(fs.owner().uuid(),failure.disk); }
     }
 
+    /**
+     * Verifica que el timeout previo al bootstrap conserva ausente la imagen.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void bootstrapTimeoutPreservesMissingImage() throws Exception {
         Path path=dir.resolve("pending.fs");
         var p=RuntimeClient.start(path,true);
         try {
             var result=new FutureTask<Bootstrap.Result>(()->Bootstrap.Result.read(p.getInputStream()));
             Thread.startVirtualThread(result);
-            p.getOutputStream().write(0x4f); p.getOutputStream().flush(); // Leave the private record incomplete.
+            p.getOutputStream().write(0x4f); p.getOutputStream().flush(); // Deja incompleto el registro privado.
             assertEquals(2,result.get(15,TimeUnit.SECONDS).code());
             terminated(p);
             assertFalse(Files.exists(path));
@@ -227,6 +310,13 @@ class RuntimeIT {
             if(p.isAlive()) { p.destroyForcibly(); assertTrue(p.waitFor(5,TimeUnit.SECONDS)); }
         }
     }
+    /**
+     * Prepara el proceso auxiliar para el intercambio privado.
+     *
+     * @param entry entrada que participa en la operación
+     * @param args argumentos de la llamada
+     * @return configuración de la JVM hija
+     */
     private static ProcessBuilder fixture(Class<?> entry, String... args) {
         var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"),"bin","java").toString(),
                 "-cp",System.getProperty("java.class.path"),entry.getName()));
@@ -234,14 +324,26 @@ class RuntimeIT {
         return new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT);
     }
     public static class SilentCandidate {
+        /**
+         * Ejecuta el candidato auxiliar para probar el lifecycle del reader.
+         *
+         * @param args argumentos de la llamada
+         * @throws Exception si falla la preparación o ejecución del escenario
+         */
         public static void main(String[] args) throws Exception {
-            // Report exactly what reached stdin. Keep stdout open without acknowledging.
+            // Comunica exactamente lo recibido en stdin y conserva stdout abierto sin confirmar.
             if (args.length==0) System.err.println(System.in.readAllBytes().length);
             else System.err.println("INPUT_RETAINED");
             new CountDownLatch(1).await(25,TimeUnit.SECONDS);
         }
     }
 
+    /**
+     * Comprueba que abandonar el intercambio libera el reader y conserva vivo al candidato.
+     *
+     * @param mode modo aplicable a la operación
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings={"timeout","unreadInput","interrupt","beforeSend"})
     void abandonedPrivateExchangeReleasesReaderAndLeavesCandidateAlive(String mode) throws Exception {
@@ -296,6 +398,12 @@ class RuntimeIT {
         }
     }
 
+    /**
+     * Verifica que el fallo al confirmar el reader conserva el resultado original.
+     *
+     * @param acknowledged indica si se recibió confirmación
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
     void readerConfirmationFailurePreservesOutcome(boolean acknowledged) throws Exception {
@@ -305,13 +413,51 @@ class RuntimeIT {
         var injected=new TimeoutException("injected confirmation failure");
         class FixtureProcess extends Process {
             int destroys;
+            /**
+             * Obtiene la entrada estándar del proceso simulado.
+             *
+             * @return stream de escritura del proceso
+             */
             public OutputStream getOutputStream() { return OutputStream.nullOutputStream(); }
+            /**
+             * Obtiene la salida estándar del proceso simulado.
+             *
+             * @return stream de lectura del proceso
+             */
             public InputStream getInputStream() { return new ByteArrayInputStream(bytes.toByteArray()); }
+            /**
+             * Obtiene la salida de errores del proceso simulado.
+             *
+             * @return stream de lectura del proceso
+             */
             public InputStream getErrorStream() { return InputStream.nullInputStream(); }
+            /**
+             * Simula la espera hasta la salida del proceso.
+             *
+             * @return código de salida del proceso
+             */
             public int waitFor() { return 0; }
+            /**
+             * Simula la espera acotada del proceso.
+             *
+             * @param timeout duración máxima de la espera
+             * @param unit unidad de tiempo de la espera
+             * @return indica si el proceso terminó en el plazo
+             */
             public boolean waitFor(long timeout,TimeUnit unit) { return true; }
+            /**
+             * Consulta el código de salida simulado.
+             *
+             * @return el código de salida simulado
+             */
             public int exitValue() { return 0; }
+            /** Simula la petición de terminación. */
             public void destroy() { destroys++; }
+            /**
+             * Obtiene la notificación de terminación simulada.
+             *
+             * @return notificación de salida del proceso
+             */
             public CompletableFuture<Process> onExit() { return CompletableFuture.failedFuture(injected); }
         }
         var candidate=new FixtureProcess();
@@ -339,16 +485,54 @@ class RuntimeIT {
         byte[] output = {};
         int confirmations, destroys;
 
+        /**
+         * Obtiene la entrada estándar del proceso simulado.
+         *
+         * @return stream de escritura del proceso
+         */
         public OutputStream getOutputStream() { return input; }
+        /**
+         * Obtiene la salida estándar del proceso simulado.
+         *
+         * @return stream de lectura del proceso
+         */
         public InputStream getInputStream() { return new ByteArrayInputStream(output); }
+        /**
+         * Obtiene la salida de errores del proceso simulado.
+         *
+         * @return stream de lectura del proceso
+         */
         public InputStream getErrorStream() { return InputStream.nullInputStream(); }
+        /**
+         * Espera la salida del proceso auxiliar.
+         *
+         * @return código de salida del proceso
+         */
         public int waitFor() { throw new AssertionError("Unbounded wait"); }
+        /**
+         * Espera la salida dentro del plazo indicado.
+         *
+         * @param time instante compartido por la operación
+         * @param unit unidad de tiempo de la espera
+         * @return indica si el proceso terminó en el plazo
+         */
         public boolean waitFor(long time,TimeUnit unit) { return true; }
+        /**
+         * Consulta el código de salida del proceso.
+         *
+         * @return el código de salida del proceso
+         */
         public int exitValue() {
             if (!exit.isDone()) throw new IllegalThreadStateException();
             return 0;
         }
+        /** Solicita terminar el proceso auxiliar. */
         public void destroy() { destroys++; }
+        /**
+         * Obtiene la notificación de salida.
+         *
+         * @return notificación de salida del proceso
+         */
         public CompletableFuture<Process> onExit() {
             if (++confirmations == 1) return CompletableFuture.failedFuture(unconfirmed);
             observing.countDown();
@@ -356,12 +540,24 @@ class RuntimeIT {
         }
     }
 
+    /**
+     * Captura el fallo de formato para comprobar el resultado.
+     *
+     * @param pipeline mecanismo de arranque de los procesos
+     * @return fallo de arranque con su resultado
+     */
     private RuntimeClient.StartupFailure formatFailure(RuntimeClient.FormatPipeline pipeline) {
         return assertThrows(RuntimeClient.StartupFailure.class,()->ScopedValue
                 .where(RuntimeClient.FORMAT_PIPELINE,pipeline)
                 .call(()->RuntimeClient.format(dir.resolve("fixture.fs"),geometry,"v",pass,pass)));
     }
 
+    /**
+     * Verifica que el formato conserva la propiedad del reader sin confirmar.
+     *
+     * @param acknowledged indica si se recibió confirmación
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
     void publicFormatRetainsUnconfirmedReader(boolean acknowledged) throws Exception {
@@ -386,6 +582,11 @@ class RuntimeIT {
         assertFalse(RuntimeClient.ownsReader(reader));
     }
 
+    /**
+     * Verifica que cancelar registros pendientes conserva los límites y la propiedad.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void cancelledPendingRegistrationsRemainBoundedAndOwned() throws Exception {
         var pending = new CountDownLatch(32);
         var resume = new CountDownLatch(1);
@@ -447,9 +648,15 @@ class RuntimeIT {
     }
 
     public static class AliasMount {
+        /**
+         * Ejecuta el auxiliar de bootstrap desde el Classpath distribuido.
+         *
+         * @param args argumentos de la llamada
+         * @throws Exception si falla la preparación o ejecución del escenario
+         */
         public static void main(String[] args) throws Exception {
-            // RuntimeMain keeps mount failures private. Observe the existing exception at
-            // its throw site while running the real candidate, even if it exits normally.
+            // RuntimeMain mantiene privados los fallos de montaje. Se observa la excepción en el punto
+            // donde la lanza el candidato real, incluso si el proceso termina normalmente.
             Path trace = Files.createTempFile(Path.of(args[0]).getParent(),"alias-mount-", ".jfr");
             try (var recording = new jdk.jfr.Recording()) {
                 recording.enable("jdk.JavaExceptionThrow").withStackTrace();
@@ -468,6 +675,12 @@ class RuntimeIT {
             } finally { Files.deleteIfExists(trace); }
         }
     }
+    /**
+     * Extrae los archivos de la distribución de prueba.
+     *
+     * @param distribution ruta de la distribución extraída
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private static void extract(Path distribution) throws IOException {
         try(var zip=new ZipFile("target/filesystem.zip")) {
             for(var item:zip.stream().filter(e->!e.isDirectory()).toList()) {
@@ -476,6 +689,11 @@ class RuntimeIT {
             }
         }
     }
+    /**
+     * Comprueba autonomía del Classpath distribuido y vencimiento del plazo inicial.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void extractedOwnerUsesOnlyDistributedClasspathAndExpiresInitialGrace() throws Exception {
         Path path=dir.resolve("new.fs");
         extract(dir);

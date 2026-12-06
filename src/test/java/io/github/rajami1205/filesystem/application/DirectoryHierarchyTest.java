@@ -1,3 +1,7 @@
+/*
+ * Prueba resolución, reconstrucción y mutación atómica del árbol D03, incluidas rutas límite,
+ * corrupción y Rollback.
+ */
 package io.github.rajami1205.filesystem.application;
 
 import io.github.rajami1205.filesystem.infrastructure.disk.DirectoryCodec;
@@ -20,15 +24,37 @@ class DirectoryHierarchyTest {
     @TempDir Path dir;
     final DiskGeometry g = new DiskGeometry(1 << 20, 512);
 
+    /**
+     * Prepara la imagen temporal del escenario.
+     *
+     * @param geometry geometría validada del disco
+     * @return ruta del archivo
+     * @throws IOException si falla la operación de entrada o salida
+     */
     Path image(DiskGeometry geometry) throws IOException {
         Path path = dir.resolve("tree.fs");
         try (var disk = VirtualDisk.create(path, geometry, "tree")) { return path; }
     }
 
+    /**
+     * Crea un hijo en el directorio de prueba.
+     *
+     * @param s Session de la conexión
+     * @param parent directorio padre
+     * @param name nombre exacto que se procesa
+     * @param type tipo que selecciona la operación
+     * @return FCB del recurso
+     * @throws IOException si falla la operación de entrada o salida
+     */
     Fcb child(IndexedStorage s, int parent, String name, Fcb.Type type) throws IOException {
         return s.linkChild(parent, name, type, 060, 1, 1, new byte[0]);
     }
 
+    /**
+     * Comprueba los límites de una imagen vacía antes de inicializar root.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void emptyImageAndRootBoundaries() throws Exception {
         Path path = image(g);
         try (var s = IndexedStorage.open(path)) {
@@ -51,12 +77,17 @@ class DirectoryHierarchyTest {
         }
     }
 
+    /**
+     * Verifica los modos del resolver y la reconstrucción de rutas.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void traversalModesAndReconstruction() throws Exception {
         try (var s = IndexedStorage.open(image(g))) {
             s.initializeRoot();
             int d = child(s, 0, " D ", DIRECTORY).id();
             int f = child(s, d, "é", FILE).id();
-            // A relative target starts at the link's own directory.
+            // Un destino relativo parte del directorio del link.
             int link = s.linkChild(d, "link", SYMBOLIC_LINK, 077, 1, 1, "é".getBytes(StandardCharsets.UTF_8)).id();
             assertEquals("/ D /é", s.absolutePath(f));
             assertEquals(f, s.resolve(d, "./..// D /é", FOLLOW_FINAL_LINK).resource().id());
@@ -65,7 +96,7 @@ class DirectoryHierarchyTest {
                 assertEquals(0, s.resolve(d, root, FOLLOW_FINAL_LINK).resource().id());
             assertEquals(link, s.resolve(d, "link", NO_FOLLOW_FINAL_LINK).resource().id());
             assertEquals(f, s.resolve(0, "/ D /link", FOLLOW_FINAL_LINK).resource().id());
-            // Links point only to regular files, so they are never traversed as directories.
+            // Los links sólo apuntan a archivos regulares y no se atraviesan como directorios.
             for (String path : List.of("link/", "link/..", "link/file"))
                 assertThrows(DirectoryHierarchy.InvalidType.class, () -> s.resolve(d, path, NO_FOLLOW_FINAL_LINK));
             for (String path : List.of("", "É", "é/", "é/.", "é/..", "/missing/../x"))
@@ -79,6 +110,11 @@ class DirectoryHierarchyTest {
         }
     }
 
+    /**
+     * Comprueba los límites UTF-8 del argumento y la ruta efectiva.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void effectiveAndOriginalUtf8Limits() throws Exception {
         try (var s = IndexedStorage.open(image(g))) {
             s.initializeRoot();
@@ -97,13 +133,18 @@ class DirectoryHierarchyTest {
             var before = s.inspect();
             assertThrows(IllegalArgumentException.class, () -> child(s, end, "x", FILE));
             assertEquals(before, s.inspect());
-            // D02 can store a structurally sound FCB and directory payload with an overlong D03 path.
+            // D02 admite FCB y payload estructuralmente válidos cuya ruta excede el límite de D03.
             Fcb unreachableByPath = s.create(FILE, 0, 1, 1, end);
             s.replace(end, DirectoryCodec.encode(List.of(new DirectoryEntry(unreachableByPath.id(), "x")), g));
             assertThrows(IllegalArgumentException.class, s::inspectHierarchy);
         }
     }
 
+    /**
+     * Verifica orden, compactación y persistencia con páginas compartidas.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void sharedTableAndBitmapOrderingCompactionAndPersistence() throws Exception {
         Path path = image(g);
         String first = "z".repeat(255), second = "a".repeat(255);
@@ -144,11 +185,24 @@ class DirectoryHierarchyTest {
         }
     }
 
+    /**
+     * Extrae los nombres de las entradas del directorio.
+     *
+     * @param s Session de la conexión
+     * @return textos en orden
+     * @throws IOException si falla la operación de entrada o salida
+     */
     List<String> names(IndexedStorage s) throws IOException {
         return DirectoryCodec.decode(s.read(0, 0, Math.toIntExact(s.record(0).size())), g)
                 .stream().map(DirectoryEntry::name).toList();
     }
 
+    /**
+     * Comprueba que una jerarquía corrupta físicamente válida se rechaza sin reparación.
+     *
+     * @param violation alteración de integridad del escenario
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @ParameterizedTest
     @ValueSource(strings = {"duplicateName", "duplicateChild", "free", "range", "parent", "unreachable",
             "self", "cycle", "rootEntry", "rootMode", "rootGroup", "oversize"})
@@ -199,14 +253,14 @@ class DirectoryHierarchyTest {
                     s.replace(0, Arrays.copyOf(maximum, maximum.length + 1));
                 }
                 case "rootMode", "rootGroup" -> s.delete(1);
-                case "unreachable" -> { /* Slot 1 is active with no incoming entry. */ }
+                case "unreachable" -> { /* El slot 1 está activo y carece de entrada entrante. */ }
                 default -> throw new AssertionError(violation);
             }
         }
         if (violation.equals("rootMode") || violation.equals("rootGroup")) {
             try (var disk = VirtualDisk.open(path)) {
                 byte[] table = disk.readBlock(g.fcbStart());
-                if (violation.equals("rootMode")) table[2] = 0100; // Invalid seventh permission bit.
+                if (violation.equals("rootMode")) table[2] = 0100; // Séptimo bit de permisos inválido.
                 else table[12] = 0;
                 disk.writeBlock(g.fcbStart(), table);
             }
@@ -225,6 +279,11 @@ class DirectoryHierarchyTest {
         assertArrayEquals(before, Files.readAllBytes(path));
     }
 
+    /**
+     * Verifica el presupuesto exacto cuando los FCB comparten página.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void sharedFcbPageExactBudgetAndRejections() throws Exception {
         Path path = image(new DiskGeometry(32L << 20, 4096));
         int[] writes = {0};
@@ -238,19 +297,40 @@ class DirectoryHierarchyTest {
             assertEquals(0, writes[0]);
             s.inspectHierarchy();
             assertEquals(0, s.record(0).size());
-            // Child data + 5 child indices + 2 parent blocks + bitmap + one shared FCB page.
+            // Datos del hijo, cinco índices, dos bloques del padre, bitmap y una página FCB compartida.
             s.linkChild(0, "fits", FILE, 0, 1, 1, new byte[4087 * 4096]);
             assertEquals(4096, writes[0]);
             s.inspectHierarchy();
         }
     }
 
+    /**
+     * Comprueba un instante por mutación y recorridos sin escritura.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void oneTimestampPerMutationAndReadOnlyTraversal() throws Exception {
         Path path = image(g);
         Clock advancing = new Clock() {
             private long millis = 10;
+            /**
+             * Obtiene la zona del reloj de prueba.
+             *
+             * @return zona del reloj
+             */
             @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            /**
+             * Selecciona la zona del reloj de prueba.
+             *
+             * @param zone zona horaria del reloj
+             * @return reloj del escenario
+             */
             @Override public Clock withZone(ZoneId zone) { throw new UnsupportedOperationException(); }
+            /**
+             * Suministra el instante controlado de la operación.
+             *
+             * @return instante del escenario
+             */
             @Override public Instant instant() { return Instant.ofEpochMilli(millis++); }
         };
         int[] writes = {0};
@@ -274,6 +354,11 @@ class DirectoryHierarchyTest {
         }
     }
 
+    /**
+     * Verifica que la falta de capacidad conserva el padre original.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void capacityFailureDoesNotPublishStagedParent() throws Exception {
         Path path = image(g);
         try (var s = IndexedStorage.open(path)) { s.initializeRoot(); }
@@ -285,6 +370,12 @@ class DirectoryHierarchyTest {
         assertArrayEquals(before, Files.readAllBytes(path));
     }
 
+    /**
+     * Comprueba la restauración tras fallar una escritura física.
+     *
+     * @param operation operación que se ejecuta
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @ParameterizedTest
     @ValueSource(strings = {"insert", "remove", "fault"})
     void rollbackAfterPhysicalWrites(String operation) throws Exception {

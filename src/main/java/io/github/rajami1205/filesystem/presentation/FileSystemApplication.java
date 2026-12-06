@@ -1,3 +1,7 @@
+/*
+ * Inicia la presentación de terminal del File System. Configura JLine, el montaje opcional y el
+ * ciclo de vida del shell.
+ */
 package io.github.rajami1205.filesystem.presentation;
 
 import io.github.rajami1205.filesystem.application.RuntimeClient;
@@ -15,15 +19,21 @@ public final class FileSystemApplication {
     private static final int EXIT_FAILURE = 1;
     private static final int EXIT_USAGE = 2;
 
+    /** Impide construir el punto de entrada. */
     private FileSystemApplication() {}
 
+    /**
+     * Configura JLine y ejecuta el shell tras validar los argumentos.
+     *
+     * @param args argumentos de la llamada
+     */
     public static void main(String[] args) {
         if (args.length > 1 || (args.length == 1 && args[0].isBlank())) {
             System.err.println("Uso: java myFileSystem [disco.fs]");
             System.exit(EXIT_USAGE);
         }
         int status;
-        // dumb(true) allows the documented fallback (IDE console, redirected input) without a JLine warning.
+        // dumb(true) admite la consola de IDE o entrada redirigida sin el aviso de JLine.
         try (Terminal terminal = TerminalBuilder.builder().system(true).dumb(true).build()) {
             var shell = new Shell(terminal);
             status = start(shell, args);
@@ -37,7 +47,14 @@ public final class FileSystemApplication {
         System.exit(status);
     }
 
-    /** Without arguments the shell starts unmounted; a disk argument mounts it and logs in. Never formats. */
+    /**
+     * Monta y autentica si se suministra una imagen al launcher. Sin argumentos inicia el shell sin
+     * montar. Con imagen monta y autentica sin ejecutar format.
+     *
+     * @param shell intérprete que conduce el diálogo
+     * @param args argumentos de la llamada
+     * @return código de salida del arranque
+     */
     private static int start(Shell shell, String[] args) {
         if (args.length == 0) {
             return EXIT_OK;
@@ -75,11 +92,16 @@ public final class FileSystemApplication {
         return EXIT_FAILURE;
     }
 
+    /**
+     * Cierra el recurso durante la salida.
+     *
+     * @param client participante cliente del Handshake
+     */
     private static void closeQuietly(RuntimeClient client) {
         try {
             client.exit();
         } catch (IOException alreadyClosed) {
-            // The Runtime also releases the session on disconnect.
+            // El Runtime también libera la Session al desconectar.
         }
     }
 }

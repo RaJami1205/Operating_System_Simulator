@@ -1,3 +1,7 @@
+/*
+ * Ejercita el buffer y los modos de note con entradas de terminal controladas. Comprueba guardado,
+ * descarte y presupuesto UTF-8.
+ */
 package io.github.rajami1205.filesystem.presentation;
 
 import java.io.ByteArrayInputStream;
@@ -16,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class EditorTest {
     private static final String CTRL_X = "\u0018";
 
+    /** Verifica edición por líneas preservando code points completos. */
     @Test void bufferEditsLinesAndKeepsCodePointsWhole() {
         var buffer = new TextBuffer("hola\n😀b\n");
         assertEquals(3, buffer.lineCount());
@@ -51,7 +56,15 @@ class EditorTest {
         assertEquals("", new TextBuffer("").text());
     }
 
-    // A pure-Java terminal on every OS: TerminalBuilder opens a real pty on Linux, which closes before the keys are read.
+    // Terminal Java en todos los sistemas. En Linux, el pty real de TerminalBuilder se cerraría antes de leer las teclas.
+    /**
+     * Prepara el terminal de pantalla para la prueba.
+     *
+     * @param keys asociaciones de teclas
+     * @param output destino de la salida del proceso
+     * @return terminal controlado para la prueba
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     private static Terminal screen(String keys, ByteArrayOutputStream output) throws Exception {
         var input = new ByteArrayInputStream(keys.getBytes(StandardCharsets.UTF_8));
         var terminal = new ExternalTerminal("editor", "xterm-256color", input, output, StandardCharsets.UTF_8);
@@ -59,6 +72,15 @@ class EditorTest {
         return terminal;
     }
 
+    /**
+     * Ejecuta el editor con la entrada del escenario.
+     *
+     * @param original contenido inicial
+     * @param keys asociaciones de teclas
+     * @param saved contenidos guardados por el editor
+     * @return resultado del intercambio
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     private static Editor.Result edit(String original, String keys, List<String> saved) throws Exception {
         try (var terminal = screen(keys, new ByteArrayOutputStream())) {
             Editor.Store store = bytes -> saved.add(new String(bytes, StandardCharsets.UTF_8));
@@ -66,6 +88,11 @@ class EditorTest {
         }
     }
 
+    /**
+     * Comprueba edición por teclas y guardado del buffer completo.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void fullScreenKeysEditAndSaveTheWholeBuffer() throws Exception {
         var saved = new ArrayList<String>();
         String keys = "\033[F" + " mundo" + "\033[B" + "fin é😀" + "\177" + "\003" + "\033[H" + "\033[3~" + "\t"
@@ -74,6 +101,11 @@ class EditorTest {
         assertEquals(List.of("hola mundo\n    in é"), saved);
     }
 
+    /**
+     * Verifica que salir sin cambios o descartarlos evita guardar.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void exitWithoutChangesOrDiscardingNeverSaves() throws Exception {
         var saved = new ArrayList<String>();
         assertEquals(Editor.Result.UNCHANGED, edit("x", CTRL_X, saved));
@@ -82,18 +114,28 @@ class EditorTest {
         assertEquals(List.of(), saved);
     }
 
+    /**
+     * Comprueba continuidad tras Escape y conservación del buffer ante exceso.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void escapeKeepsEditingAndAnOversizedSaveKeepsTheBuffer() throws Exception {
         var saved = new ArrayList<String>();
         assertEquals(Editor.Result.SAVED, edit("", "a" + CTRL_X + "\033" + "b" + CTRL_X + "s", saved));
         assertEquals(List.of("ab"), saved);
         saved.clear();
         String full = "a".repeat(Editor.MAX_BYTES);
-        // Insertion is refused before the cursor or buffer changes.
+        // Se rechaza la inserción antes de modificar el cursor o el buffer.
         String keys = "\033[F" + "b" + CTRL_X + "s" + CTRL_X + "n";
         assertEquals(Editor.Result.UNCHANGED, edit(full, keys, saved));
         assertEquals(List.of(), saved);
     }
 
+    /**
+     * Verifica el límite UTF-8 exacto en ambos modos.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void exactUtf8BudgetInBothModes() throws Exception {
         String prefix="a".repeat(Editor.MAX_BYTES-4);
         var buffer=new TextBuffer(prefix);
@@ -116,6 +158,11 @@ class EditorTest {
         assertEquals(List.of(exact+"\n"),saved);
     }
 
+    /**
+     * Comprueba el reemplazo por líneas en el modo de texto.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void lineModeReplacesTheContentWithTypedLines() throws Exception {
         var saved = new ArrayList<String>();
         var answers = new ArrayDeque<>(List.of("uno", "dos", ":x", "", "tres", ":x", "s"));

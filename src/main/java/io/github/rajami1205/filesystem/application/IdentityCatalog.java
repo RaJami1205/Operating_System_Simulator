@@ -1,3 +1,7 @@
+/*
+ * Relaciona las tablas de usuarios y grupos con la jerarquía. Comprueba las referencias a HOMEs y
+ * las identidades del bootstrap.
+ */
 package io.github.rajami1205.filesystem.application;
 
 import io.github.rajami1205.filesystem.model.disk.CapacityExceeded;
@@ -12,21 +16,47 @@ final class IdentityCatalog {
     final User[] users = new User[DiskGeometry.USER_COUNT];
     final Group[] groups = new Group[DiskGeometry.GROUP_COUNT];
 
+    /**
+     * Localiza al usuario activo por nombre.
+     *
+     * @param name nombre exacto que se procesa
+     * @return registro del usuario
+     */
     User user(String name) {
         for (User u : users) if (u != null && u.name().equals(name)) return u;
         return null;
     }
 
+    /**
+     * Localiza al grupo activo por nombre.
+     *
+     * @param name nombre exacto que se procesa
+     * @return registro del grupo
+     */
     Group group(String name) {
         for (Group g : groups) if (g != null && g.name().equals(name)) return g;
         return null;
     }
 
+    /**
+     * Selecciona el primer slot libre de la tabla.
+     *
+     * @param slots registros de la tabla
+     * @param start posición inicial
+     * @return el primer slot libre de la tabla
+     * @throws CapacityExceeded si la capacidad disponible resulta insuficiente
+     */
     static int firstFree(Object[] slots, int start) {
         for (int i = start; i < slots.length; i++) if (slots[i] == null) return i;
         throw new CapacityExceeded("Identity table full");
     }
 
+    /**
+     * Comprueba referencias entre usuarios, grupos, HOMEs y FCBs.
+     *
+     * @param tree vista de la jerarquía de directorios
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     void validate(DirectoryHierarchy tree) {
         if (groups[0] == null || !groups[0].name().equals("root") || groups[1] == null || !groups[1].name().equals("users")
                 || users[0] == null || !users[0].name().equals("root") || users[0].home() != 1)
@@ -54,6 +84,12 @@ final class IdentityCatalog {
                 throw new IllegalArgumentException("Inactive FCB owner or group");
     }
 
+    /**
+     * Valida la identidad y las estructuras obligatorias del bootstrap.
+     *
+     * @param tree vista de la jerarquía de directorios
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     void validateBootstrap(DirectoryHierarchy tree) {
         validate(tree);
         if (!users[0].fullName().equals("root") || tree.active(0).mode() != 075
@@ -67,6 +103,15 @@ final class IdentityCatalog {
             if (tree.records[i] != null) throw new IllegalArgumentException("Unexpected bootstrap resource");
     }
 
+    /**
+     * Comprueba las propiedades permanentes del directorio del sistema.
+     *
+     * @param tree vista de la jerarquía de directorios
+     * @param id identificador que se consulta
+     * @param name nombre exacto que se procesa
+     * @param group grupo asociado
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     private static void systemDirectory(DirectoryHierarchy tree, int id, String name, int group) {
         Fcb fcb = tree.active(id);
         if (tree.lookup(0, name).child() != id || fcb.type() != Fcb.Type.DIRECTORY || fcb.parent() != 0

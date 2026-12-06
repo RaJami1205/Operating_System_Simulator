@@ -1,3 +1,7 @@
+/*
+ * Prueba creación exclusiva, reapertura e integridad estructural D01. Comprueba que rechazar
+ * imágenes corruptas conserva sus bytes.
+ */
 package io.github.rajami1205.filesystem.infrastructure.disk;
 
 import io.github.rajami1205.filesystem.model.disk.DiskGeometry;
@@ -14,6 +18,11 @@ class VirtualDiskTest {
     @TempDir Path dir;
     private final DiskGeometry g = new DiskGeometry((1L << 20) + 4096, 4096);
 
+    /**
+     * Verifica reapertura de una imagen con recursos asignados.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void structuralImageSurvivesReopenWithUsedResources() throws Exception {
         Path path = dir.resolve("volume.fs");
         int last = g.totalBlocks() - 1;
@@ -33,7 +42,7 @@ class VirtualDiskTest {
             disk.writeBlock(2, bits);
             disk.writeBlock(g.userStart(), data);
             byte[] sb = disk.readBlock(1);
-            sb[208] = 1; // Structural opening recognizes FORMATTED without interpreting the tables.
+            sb[208] = 1; // La apertura estructural reconoce FORMATTED sin interpretar las tablas.
             disk.writeBlock(1, sb);
         }
         try (VirtualDisk disk = VirtualDisk.open(path)) {
@@ -44,6 +53,11 @@ class VirtualDiskTest {
         }
     }
 
+    /**
+     * Comprueba validación previa y conservación de archivos existentes.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void validatesBeforeCreatingAndNeverReplacesExistingFiles() throws Exception {
         Path file = dir.resolve("disk.fs");
         assertThrows(IllegalArgumentException.class, () -> VirtualDisk.create(file, g, "é".repeat(33)));
@@ -55,6 +69,11 @@ class VirtualDiskTest {
         assertArrayEquals(original, Files.readAllBytes(file));
     }
 
+    /**
+     * Verifica rechazo de corrupción sin reparación y liberación del FileLock.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void rejectsCorruptionWithoutRepairAndReleasesLock() throws Exception {
         Path file = dir.resolve("image.fs");
         try (VirtualDisk ignored = VirtualDisk.create(file, g, "x")) {}

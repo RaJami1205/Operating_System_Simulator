@@ -1,3 +1,7 @@
+/*
+ * Conecta el cliente con la JVM propietaria por TCP loopback. Coordina discovery, arranque privado
+ * y solicitudes OSIP de la Session.
+ */
 package io.github.rajami1205.filesystem.application;
 
 import io.github.rajami1205.filesystem.model.disk.DiskGeometry;
@@ -10,31 +14,73 @@ import java.util.concurrent.*;
 import java.util.regex.Pattern;
 import static io.github.rajami1205.filesystem.application.RuntimeWire.*;
 
-/** Client transport. Session and handle authority never cross the process boundary. */
+/** Transporte del cliente. La autoridad sobre Sessions y handles permanece en el Runtime. */
 public final class RuntimeClient implements AutoCloseable {
     public record Context(UUID session,int state,int uid,int home,int cwd) {}
     public static final class Failure extends IOException {
         public final int code,outcome;
+        /**
+         * Conserva el código y el resultado de la operación rechazada.
+         *
+         * @param code código de error
+         * @param outcome resultado comunicado de la operación
+         */
         Failure(int code,int outcome) { super("Runtime error "+code); this.code=code; this.outcome=outcome; }
+        /**
+         * Codifica el fallo para su respuesta por IPC.
+         *
+         * @return bytes del fallo para su respuesta por IPC
+         */
         byte[] payload() { return error(code,outcome); }
     }
     public static final class StartupFailure extends IOException {
         public final int result;
         public final UUID disk,instance;
+        /**
+         * Conserva el resultado del bootstrap y los UUID recibidos.
+         *
+         * @param r resultado privado del bootstrap
+         */
         StartupFailure(Bootstrap.Result r) {
             super(r.code()==3 ? "OUTCOME_UNKNOWN" : "Format startup result "+r.code());
             result=r.code(); disk=r.disk(); instance=r.instance();
         }
     }
+    /**
+     * Codifica el código de error y el resultado de la operación.
+     *
+     * @param code código de error
+     * @param outcome resultado comunicado de la operación
+     * @return bytes del código de error y el resultado de la operación
+     */
     static byte[] error(int code,int outcome) {
         return ByteBuffer.allocate(3).putShort((short)code).put((byte)outcome).array();
     }
     private final Socket socket;
     private final UUID instance;
     private long last;
+    /**
+     * Vincula el cliente al socket y a la instancia verificada.
+     *
+     * @param socket conexión con el peer
+     * @param d anuncio de discovery
+     * @param last último identificador de frame
+     */
     private RuntimeClient(Socket socket,Discovery d,long last) { this.socket=socket; instance=d.instance(); this.last=last; }
+    /**
+     * Obtiene la identidad de la instancia conectada.
+     *
+     * @return identificador de la instancia o handle solicitado
+     */
     public UUID instance() { return instance; }
 
+    /**
+     * Construye el proceso Java usando el Classpath de ejecución.
+     *
+     * @param entry clase con el punto de entrada de la JVM
+     * @param args argumentos de la llamada
+     * @return configuración de la JVM hija
+     */
     private static ProcessBuilder javaProcess(Class<?> entry, String... args) {
         var entries=System.getProperty("java.class.path").split(Pattern.quote(File.pathSeparator),-1);
         for(int i=0;i<entries.length;i++) entries[i]=Path.of(entries[i]).toAbsolutePath().normalize().toString();
@@ -43,27 +89,56 @@ public final class RuntimeClient implements AutoCloseable {
         command.addAll(List.of(args));
         return new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD);
     }
+    /**
+     * Inicia el proceso candidato.
+     *
+     * @param path ruta de la imagen en el host
+     * @param format indica si se solicita formato
+     * @return proceso hijo
+     * @throws IOException si falla la operación de entrada o salida
+     */
     static Process start(Path path,boolean format) throws IOException {
         var builder = javaProcess(RuntimeMain.class, format ? "format" : "mount", path.toString());
         if (!format) builder.redirectOutput(ProcessBuilder.Redirect.DISCARD);
         return builder.start();
     }
 
-    /** Private pipe reader. Its lifetime can be bounded independently of the persistent owner.
-     * Validate EOF here before forwarding the single receipt and exiting. */
+    /**
+     * El reader del pipe privado tiene vida independiente del propietario persistente. Valida
+     * EOF antes de reenviar el único recibo y salir.
+     */
     public static final class ReceiptReader {
+        /**
+         * Lee un único recibo del pipe privado y lo reenvía si es válido.
+         *
+         * @param args argumentos de la llamada
+         */
         public static void main(String[] args) {
             try { Bootstrap.Result.read(System.in).write(System.out); }
-            catch (IOException invalidOrMissing) { /* Empty output means no validated receipt. */ }
+            catch (IOException invalidOrMissing) { /* Una salida vacía indica que no se validó un recibo. */ }
         }
     }
 
     @FunctionalInterface
-    interface FormatPipeline { List<Process> start(Path target) throws IOException; }
+    interface FormatPipeline {
+        /**
+         * Inicia los procesos del pipeline privado de formato.
+         *
+         * @param target destino solicitado
+         * @return procesos del pipeline
+         * @throws IOException si falla la operación de entrada o salida
+         */
+        List<Process> start(Path target) throws IOException; }
     static final ScopedValue<FormatPipeline> FORMAT_PIPELINE = ScopedValue.newInstance();
     private static final int MAX_FORMAT_READERS = 32;
     private static final Set<FormatExchange> reservations = new HashSet<>();
 
+    /**
+     * Comprueba la propiedad del reader pendiente.
+     *
+     * @param reader reader del intercambio privado
+     * @return true si el reader pertenece a un intercambio registrado
+     */
     static boolean ownsReader(Process reader) {
         List<FormatExchange> snapshot;
         synchronized (reservations) { snapshot = List.copyOf(reservations); }
@@ -73,6 +148,12 @@ public final class RuntimeClient implements AutoCloseable {
         return false;
     }
 
+    /**
+     * Reserva capacidad antes de iniciar el reader.
+     *
+     * @return reserva del intercambio privado
+     * @throws StartupFailure si el bootstrap no confirma el arranque
+     */
     private static FormatExchange reserveReader() throws StartupFailure {
         List<FormatExchange> snapshot;
         synchronized (reservations) { snapshot = List.copyOf(reservations); }
@@ -95,15 +176,18 @@ public final class RuntimeClient implements AutoCloseable {
 
         private IOException pending;
 
+        /** Libera la reserva del reader. */
         private void release() {
             synchronized (reservations) { reservations.remove(this); }
         }
 
+        /** Libera la reserva después de confirmar la salida del reader. */
         private synchronized void confirmedExit() {
             reader = null;
             release();
         }
 
+        /** Reconcilia el estado del proceso con la reserva pendiente. */
         private void reconcile() {
             Process retained;
             synchronized (this) {
@@ -112,6 +196,7 @@ public final class RuntimeClient implements AutoCloseable {
             if (retained != null && !retained.isAlive()) confirmedExit();
         }
 
+        /** Libera la reserva si el intercambio terminó sin iniciar el reader. */
         private synchronized void finishedWithoutReader() {
             if (reader == null) {
                 workerFinished.countDown();
@@ -119,6 +204,11 @@ public final class RuntimeClient implements AutoCloseable {
             }
         }
 
+        /**
+         * Abandona el intercambio manteniendo la propiedad de los recursos pendientes.
+         *
+         * @return fallo de arranque con los errores secundarios de cleanup
+         */
         IOException abandon() {
             Process active;
             synchronized (this) {
@@ -153,6 +243,11 @@ public final class RuntimeClient implements AutoCloseable {
             }
         }
 
+        /**
+         * Registra el fallo secundario de cleanup.
+         *
+         * @param cause causa original
+         */
         private synchronized void recordCleanup(Throwable cause) {
             if (cleanupFailure == null) {
                 cleanupFailure = new IOException("Receipt reader cleanup failed", cause);
@@ -160,6 +255,17 @@ public final class RuntimeClient implements AutoCloseable {
             } else cleanupFailure.addSuppressed(cause);
         }
 
+        /**
+         * Intercambia la solicitud y el recibo dentro del plazo conservando la propiedad del reader.
+         *
+         * @param candidate estado candidato que se comprueba
+         * @param receiptReader proceso que valida el recibo privado
+         * @param bytes bytes de la representación binaria
+         * @param limit límite de tiempo de la operación
+         * @return resultado del intercambio
+         * @throws IOException si falla la operación de entrada o salida
+         * @throws StartupFailure si el bootstrap no confirma el arranque
+         */
         Bootstrap.Result transfer(Process candidate, Process receiptReader, byte[] bytes, long limit) throws IOException {
             StartupFailure primary = null;
             synchronized (this) { reader = receiptReader; }
@@ -168,7 +274,7 @@ public final class RuntimeClient implements AutoCloseable {
                     if (abandoned || System.nanoTime() >= limit)
                         throw new StartupFailure(new Bootstrap.Result(2,Bootstrap.ZERO,Bootstrap.ZERO));
 
-                    // A single bounded OSFB on an initially empty pipe (under 1 KiB for D03-valid input).
+                    // Un único OSFB acotado en un pipe inicialmente vacío ocupa menos de 1 KiB para entradas D03 válidas.
                     sent = true;
                 }
                 out.write(bytes);
@@ -202,7 +308,7 @@ public final class RuntimeClient implements AutoCloseable {
                     confirmedExit();
                 } catch (RuntimeException e) {
                     recordCleanup(e);
-                    // A failed confirmation does not end ownership. Admission also reconciles missed exits.
+                    // Una confirmación fallida conserva la propiedad. La admisión también reconcilia salidas pendientes.
                     try { receiptReader.onExit().whenComplete((process, error) -> {
                         if (error == null) confirmedExit();
                         else recordCleanup(error);
@@ -224,9 +330,28 @@ public final class RuntimeClient implements AutoCloseable {
             }
         }
     }
+    /**
+     * Adquiere el Runtime para montar la imagen.
+     *
+     * @param path ruta de la imagen en el host
+     * @return cliente conectado al Runtime
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public static RuntimeClient mount(Path path) throws IOException {
         return acquire(()->new Failure(RUNTIME_UNAVAILABLE,0),limit->discover(path.toRealPath(),limit,null));
     }
+    /**
+     * Solicita formato mediante el intercambio privado.
+     *
+     * @param path ruta de la imagen en el host
+     * @param geometry geometría validada del disco
+     * @param volume nombre del volumen
+     * @param password contraseña recibida
+     * @param confirmation confirmación de la nueva contraseña
+     * @return cliente conectado al Runtime
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     public static RuntimeClient format(Path path,DiskGeometry geometry,String volume,char[] password,char[] confirmation)
             throws IOException {
         if(password==null || confirmation==null || password.length>128 || confirmation.length>128)
@@ -243,19 +368,44 @@ public final class RuntimeClient implements AutoCloseable {
                 finally { exchange.finishedWithoutReader(); }
             });
         } catch (RuntimeException | Error failure) {
-            // Includes failure to start the acquisition worker.
+            // Incluye el fallo al arrancar el worker de adquisición.
             exchange.finishedWithoutReader();
             input.close();
             throw failure;
         }
     }
     @FunctionalInterface
-    interface Acquisition { RuntimeClient run(long limit) throws IOException; }
+    interface Acquisition {
+        /**
+         * Ejecuta el intercambio con el proceso candidato.
+         *
+         * @param limit límite de tiempo de la operación
+         * @return cliente conectado al Runtime
+         * @throws IOException si falla la operación de entrada o salida
+         */
+        RuntimeClient run(long limit) throws IOException; }
 
-    // Host path lookup and process creation may block outside socket timeout control.
+    // La resolución de rutas del host y la creación de procesos pueden bloquear fuera del timeout del socket.
+    /**
+     * Localiza el Runtime o coordina su arranque.
+     *
+     * @param timeout fallo asociado al vencimiento del plazo
+     * @param operation operación que se ejecuta
+     * @return cliente conectado al Runtime
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private static RuntimeClient acquire(java.util.function.Supplier<IOException> timeout,Acquisition operation) throws IOException {
         return acquire(timeout,operation,deadline(30));
     }
+    /**
+     * Adquiere el Runtime con el límite temporal indicado.
+     *
+     * @param timeout fallo asociado al vencimiento del plazo
+     * @param operation operación que se ejecuta
+     * @param limit límite de tiempo de la operación
+     * @return cliente conectado al Runtime
+     * @throws IOException si falla la operación de entrada o salida
+     */
     static RuntimeClient acquire(java.util.function.Supplier<IOException> timeout, Acquisition operation, long limit)
             throws IOException {
         var completed=new CompletableFuture<RuntimeClient>();
@@ -275,17 +425,40 @@ public final class RuntimeClient implements AutoCloseable {
             throw timeout.get();
         }
     }
+    /**
+     * Coordina el formato y la adquisición de la conexión.
+     *
+     * @param path ruta de la imagen en el host
+     * @param input entrada que se suministra
+     * @param limit límite de tiempo de la operación
+     * @param exchange intercambio privado reservado
+     * @param pipeline mecanismo de arranque de los procesos
+     * @return cliente conectado al Runtime
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private static RuntimeClient format(Path path,Bootstrap input,long limit,
             FormatExchange exchange, FormatPipeline pipeline) throws IOException {
         Path absolute=path.toAbsolutePath();
         Path target=absolute.getParent()==null ? absolute.toRealPath() :
                 absolute.getParent().toRealPath().resolve(absolute.getFileName());
-        // Prepare bytes before starting a child. The worker owns the bytes until its pipe write completes.
+        // Prepara los bytes antes de iniciar el hijo. El worker conserva su propiedad hasta completar la escritura.
         byte[] bytes;
         var b=ByteBuffer.allocate(4096);
         try {
             var output=new OutputStream() {
+                /**
+                 * Escribe los datos de bootstrap en el pipe.
+                 *
+                 * @param n valor numérico que se procesa
+                 */
                 public void write(int n) { b.put((byte)n); }
+                /**
+                 * Escribe el tramo solicitado en el stream del candidato.
+                 *
+                 * @param data bytes del intercambio
+                 * @param off posición inicial del tramo
+                 * @param len longitud del tramo
+                 */
                 public void write(byte[] data,int off,int len) { b.put(data,off,len); }
             };
             input.write(output);
@@ -302,15 +475,37 @@ public final class RuntimeClient implements AutoCloseable {
         try { return discover(target,limit,result); }
         catch(IOException e) { throw new StartupFailure(new Bootstrap.Result(4,result.disk(),result.instance())); }
     }
+    /**
+     * Construye el fallo por vencimiento del plazo de arranque.
+     *
+     * @param result resultado observado
+     * @return fallo de arranque con su resultado
+     */
     private static StartupFailure startupTimeout(Bootstrap.Result result) {
         if(result==null) return new StartupFailure(new Bootstrap.Result(3,Bootstrap.ZERO,Bootstrap.ZERO));
         return new StartupFailure(result.code()==0 ? new Bootstrap.Result(4,result.disk(),result.instance()) : result);
     }
+    /**
+     * Lee la confirmación privada del bootstrap.
+     *
+     * @param candidateOutput salida privada del candidato
+     * @return resultado del intercambio
+     * @throws StartupFailure si el bootstrap no confirma el arranque
+     */
     static Bootstrap.Result acknowledgement(InputStream candidateOutput) throws StartupFailure {
         try { return Bootstrap.Result.read(candidateOutput); }
         catch(IOException lost) { throw startupTimeout(null); }
     }
 
+    /**
+     * Descubre y autentica la instancia anunciada.
+     *
+     * @param path ruta de la imagen en el host
+     * @param limit límite de tiempo de la operación
+     * @param candidate estado candidato que se comprueba
+     * @return cliente conectado al Runtime
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private static RuntimeClient discover(Path path,long limit,Bootstrap.Result candidate) throws IOException {
         boolean launched=candidate!=null;
         long backoff=10;
@@ -337,8 +532,33 @@ public final class RuntimeClient implements AutoCloseable {
         }
         throw new Failure(RUNTIME_UNAVAILABLE,0);
     }
+    /**
+     * Abre una Session autenticada.
+     *
+     * @param name nombre exacto que se procesa
+     * @param password contraseña recibida
+     * @return contexto de la Session
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public Context login(String name,char[] password) throws IOException { return credentials(LOGIN,name,password); }
+    /**
+     * Cambia la identidad de la Session actual.
+     *
+     * @param name nombre exacto que se procesa
+     * @param password contraseña recibida
+     * @return contexto de la Session
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public Context switchIdentity(String name,char[] password) throws IOException { return credentials(SWITCH_IDENTITY,name,password); }
+    /**
+     * Codifica las credenciales para la operación indicada.
+     *
+     * @param type tipo que selecciona la operación
+     * @param name nombre exacto que se procesa
+     * @param password contraseña recibida
+     * @return contexto de la Session
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private Context credentials(int type,String name,char[] password) throws IOException {
         var b=ByteBuffer.allocate(548);
         try {
@@ -346,11 +566,23 @@ public final class RuntimeClient implements AutoCloseable {
             return context(request(type,used(b),SESSION));
         } finally { Arrays.fill(b.array(),(byte)0); }
     }
+    /**
+     * Solicita el contexto vigente de la Session.
+     *
+     * @return contexto de la Session
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public Context session() throws IOException { return context(request(GET_SESSION,EMPTY,SESSION)); }
 
     public record Profile(String username, String fullName, int uid, String group,
                           String volume, String cwdPath) {}
 
+    /**
+     * Solicita el perfil vigente.
+     *
+     * @return perfil del usuario y su contexto
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public Profile profile() throws IOException {
         var b=ByteBuffer.wrap(request(GET_PROFILE,EMPTY,PROFILE));
         String username=text(b,MAX_NAME);
@@ -364,7 +596,17 @@ public final class RuntimeClient implements AutoCloseable {
         return new Profile(username,fullName,uid,group,volume,cwdPath);
     }
 
-    /** An empty group selects the default primary group (users). */
+    /**
+     * Solicita la creación del usuario y su HOME. El grupo vacío selecciona users como grupo primario
+     * predeterminado.
+     *
+     * @param username nombre de cuenta
+     * @param group grupo asociado
+     * @param fullName nombre completo del usuario
+     * @param password contraseña recibida
+     * @param confirmation confirmación de la nueva contraseña
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void createUser(String username,String group,String fullName,char[] password,char[] confirmation)
             throws IOException {
         var b=ByteBuffer.allocate(34+34+130+514+514);
@@ -378,13 +620,28 @@ public final class RuntimeClient implements AutoCloseable {
         } finally { Arrays.fill(b.array(),(byte)0); }
     }
 
+    /**
+     * Solicita la creación de un grupo.
+     *
+     * @param name nombre exacto que se procesa
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void createGroup(String name) throws IOException {
         var b=ByteBuffer.allocate(34);
         putText(b,CharBuffer.wrap(name),MAX_NAME);
         mutate(GROUPADD,used(b));
     }
 
-    /** The current password is empty when root resets another account. */
+    /**
+     * Solicita el cambio de contraseña. La contraseña actual queda vacía cuando root restablece otra
+     * cuenta.
+     *
+     * @param username nombre de cuenta
+     * @param current credencial o estado vigente
+     * @param password contraseña recibida
+     * @param confirmation confirmación de la nueva contraseña
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void changePassword(String username,char[] current,char[] password,char[] confirmation) throws IOException {
         var b=ByteBuffer.allocate(34+514+514+514);
         try {
@@ -396,7 +653,14 @@ public final class RuntimeClient implements AutoCloseable {
         } finally { Arrays.fill(b.array(),(byte)0); }
     }
 
-    /** A persistent mutation whose response is lost has an unknown outcome and is never replayed. */
+    /**
+     * Envía una operación de mutación y valida la respuesta. Si se pierde la respuesta a una mutación
+     * persistente, su resultado es desconocido y no se reintenta.
+     *
+     * @param type tipo que selecciona la operación
+     * @param data bytes del intercambio
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private void mutate(int type,byte[] data) throws IOException {
         try {
             request(type,data,OK);
@@ -406,8 +670,15 @@ public final class RuntimeClient implements AutoCloseable {
             throw new IOException("OUTCOME_UNKNOWN",lost);
         }
     }
-    // ---- FS-F08 resource operations ----------------------------------------------------
+    // FS-F08 — Operaciones sobre recursos.
 
+    /**
+     * Solicita la creación conjunta de directorios.
+     *
+     * @param paths rutas de la solicitud
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     public void makeDirectories(List<String> paths) throws IOException {
         if(paths.isEmpty() || paths.size()>0xFFFF) throw new IllegalArgumentException("mkdir needs 1 to 65535 paths");
         int frameLimit=8*1024*1024;
@@ -423,20 +694,45 @@ public final class RuntimeClient implements AutoCloseable {
         mutate(MKDIR,used(b));
     }
 
+    /**
+     * Solicita la creación de un archivo vacío.
+     *
+     * @param path ruta virtual del recurso
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void touch(String path) throws IOException {
         mutate(TOUCH,pathPayload(path));
     }
 
-    /** type uses the D02 codes: 1 FILE, 2 DIRECTORY, 3 SYMBOLIC_LINK; target is empty unless a link. */
+    /**
+     * El tipo usa los códigos D02 FILE 1, DIRECTORY 2 y SYMBOLIC_LINK 3. Sólo el link tiene
+     * texto de destino.
+     */
     public record Listed(int depth,boolean denied,int type,int mode,String owner,String group,
                          long size,long modified,String name,String target) {}
 
+    /**
+     * Recoge las filas del listado.
+     *
+     * @param path ruta virtual del recurso
+     * @param recursive indica si se incluyen descendientes
+     * @return filas visibles del listado
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public List<Listed> list(String path,boolean recursive) throws IOException {
         var all=new ArrayList<Listed>();
         listPages(path,recursive,all::addAll);
         return all;
     }
 
+    /**
+     * Entrega cada página al consumidor y continúa con el cursor recibido.
+     *
+     * @param path ruta virtual del recurso
+     * @param recursive indica si se incluyen descendientes
+     * @param consumer consumidor de las páginas recibidas
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void listPages(String path,boolean recursive,java.util.function.Consumer<List<Listed>> consumer)
             throws IOException {
         UUID token=Bootstrap.ZERO;
@@ -450,6 +746,13 @@ public final class RuntimeClient implements AutoCloseable {
         } while (!token.equals(Bootstrap.ZERO));
     }
 
+    /**
+     * Decodifica las filas de la página de listado.
+     *
+     * @param b buffer de datos binarios
+     * @return filas visibles del listado
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private static List<Listed> decodeRows(ByteBuffer b) throws IOException {
         if(b.remaining()<4) throw new Protocol();
         int count=b.getInt();
@@ -476,10 +779,24 @@ public final class RuntimeClient implements AutoCloseable {
         return items;
     }
 
+    /**
+     * Solicita la eliminación de los destinos.
+     *
+     * @param pathOrPattern ruta con posible glob en su último componente
+     * @param recursive indica si se incluyen descendientes
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void remove(String pathOrPattern,boolean recursive) throws IOException {
         mutate(REMOVE,flaggedPath(recursive,pathOrPattern));
     }
 
+    /**
+     * Solicita mover o renombrar el recurso.
+     *
+     * @param source origen de la operación
+     * @param destination destino de la operación
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void move(String source,String destination) throws IOException {
         var b=ByteBuffer.allocate(2*(2+MAX_PATH));
         putText(b,CharBuffer.wrap(source),MAX_PATH);
@@ -489,6 +806,14 @@ public final class RuntimeClient implements AutoCloseable {
 
     public record Search(List<String> paths,int skipped,boolean truncated) {}
 
+    /**
+     * Solicita las coincidencias de nombre accesibles.
+     *
+     * @param name nombre exacto que se procesa
+     * @param path ruta virtual del recurso
+     * @return coincidencias y subárboles omitidos
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public Search whereis(String name,String path) throws IOException {
         var request=ByteBuffer.allocate(2+MAX_ENTRY_NAME+2+MAX_PATH);
         putText(request,CharBuffer.wrap(name),MAX_ENTRY_NAME);
@@ -506,8 +831,15 @@ public final class RuntimeClient implements AutoCloseable {
         return new Search(paths,skipped,truncated==1);
     }
 
-    // ---- FS-F09 links and permissions --------------------------------------------------
+    // FS-F09 — Links y permisos.
 
+    /**
+     * Solicita la creación de un symbolic link.
+     *
+     * @param target destino solicitado
+     * @param linkPath ruta del nuevo symbolic link
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void link(String target,String linkPath) throws IOException {
         var b=ByteBuffer.allocate(2*(2+MAX_PATH));
         putText(b,CharBuffer.wrap(target),MAX_PATH);
@@ -515,7 +847,15 @@ public final class RuntimeClient implements AutoCloseable {
         mutate(LINK,used(b));
     }
 
-    /** mode is the six-bit owner/group mask, 0 to 63 (octal 00 to 77). */
+    /**
+     * Solicita cambiar los permisos del recurso. El modo contiene seis bits de propietario y grupo,
+     * entre 00 y 77 en octal.
+     *
+     * @param mode máscara de permisos de propietario y grupo
+     * @param path ruta virtual del recurso
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     public void changeMode(int mode,String path) throws IOException {
         if(mode<0 || mode>077) throw new IllegalArgumentException("Invalid mode");
         var b=ByteBuffer.allocate(1+2+MAX_PATH);
@@ -524,14 +864,39 @@ public final class RuntimeClient implements AutoCloseable {
         mutate(CHMOD,used(b));
     }
 
+    /**
+     * Solicita cambiar el propietario.
+     *
+     * @param username nombre de cuenta
+     * @param path ruta virtual del recurso
+     * @param recursive indica si se incluyen descendientes
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void changeOwner(String username,String path,boolean recursive) throws IOException {
         mutate(CHOWN,namedPath(recursive,username,path));
     }
 
+    /**
+     * Solicita cambiar el grupo.
+     *
+     * @param groupName nombre del grupo
+     * @param path ruta virtual del recurso
+     * @param recursive indica si se incluyen descendientes
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void changeGroup(String groupName,String path,boolean recursive) throws IOException {
         mutate(CHGRP,namedPath(recursive,groupName,path));
     }
 
+    /**
+     * Codifica nombre, ruta y opción recursiva.
+     *
+     * @param recursive indica si se incluyen descendientes
+     * @param name nombre exacto que se procesa
+     * @param path ruta virtual del recurso
+     * @return bytes de nombre, ruta y opción recursiva
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private static byte[] namedPath(boolean recursive,String name,String path) throws IOException {
         var b=ByteBuffer.allocate(1+2+MAX_NAME+2+MAX_PATH);
         b.put((byte)(recursive ? 1 : 0));
@@ -540,14 +905,31 @@ public final class RuntimeClient implements AutoCloseable {
         return used(b);
     }
 
-    // ---- FS-F10 file access ------------------------------------------------------------
+    // FS-F10 — Acceso a archivos.
 
-    /** Opens a regular file (following a final link) with a READ handle; the session enters READER. */
+    /**
+     * Abre un READ handle en el Runtime. Abre el archivo regular siguiendo el link final. La Session
+     * entra en READER con un READ handle.
+     *
+     * @param path ruta virtual del recurso
+     * @return identificador de la instancia o handle solicitado
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public UUID openRead(String path) throws IOException {
         return uuid(ByteBuffer.wrap(request(OPEN_READ,pathPayload(path),OPENED)));
     }
 
-    /** Returns up to length bytes from offset; fewer than requested means the end of the file. */
+    /**
+     * Solicita un rango del archivo abierto. Obtiene hasta length bytes desde offset. Una lectura
+     * corta indica fin del archivo.
+     *
+     * @param handle identificador del handle de la Session
+     * @param offset desplazamiento inicial en bytes
+     * @param length longitud solicitada
+     * @return bytes leídos desde el offset solicitado
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     public byte[] readRange(UUID handle,long offset,int length) throws IOException {
         if(length<1 || length>MAX_READ) throw new IllegalArgumentException("Invalid read length");
         var b=ByteBuffer.allocate(28);
@@ -558,12 +940,27 @@ public final class RuntimeClient implements AutoCloseable {
         return data;
     }
 
-    /** Opens an existing regular file with the exclusive WRITE handle (r+w); the session enters EDITOR. */
+    /**
+     * Abre un handle exclusivo para edición. Abre el archivo regular con WRITE handle exclusivo y
+     * r+w. La Session entra en EDITOR.
+     *
+     * @param path ruta virtual del recurso
+     * @return identificador de la instancia o handle solicitado
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public UUID openEdit(String path) throws IOException {
         return uuid(ByteBuffer.wrap(request(OPEN_EDIT,pathPayload(path),OPENED)));
     }
 
-    /** Replaces the whole content of the file the handle bound. A lost response has an unknown outcome. */
+    /**
+     * Envía el contenido completo al handle de edición. Reemplaza todo el contenido del FCB
+     * vinculado. Si se pierde la respuesta, el resultado es desconocido.
+     *
+     * @param handle identificador del handle de la Session
+     * @param content contenido del recurso en bytes
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     public void save(UUID handle,byte[] content) throws IOException {
         if(content.length>MAX_EDIT) throw new IllegalArgumentException("The editor content exceeds 1 MiB");
         var b=ByteBuffer.allocate(16+content.length);
@@ -572,18 +969,36 @@ public final class RuntimeClient implements AutoCloseable {
         mutate(SAVE,b.array());
     }
 
-    /** Releases the handle; the session returns to COMMAND. */
+    /**
+     * Solicita el cierre del handle. Libera el handle y devuelve la Session a COMMAND.
+     *
+     * @param handle identificador del handle de la Session
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void closeFile(UUID handle) throws IOException {
         var b=ByteBuffer.allocate(16);
         uuid(b,handle);
         request(CLOSE,b.array(),OK);
     }
 
-    /** Total of distinct files open in any session. */
+    /**
+     * Solicita el número de archivos distintos abiertos. Total de archivos distintos abiertos en
+     * cualquier Session.
+     *
+     * @return el número de archivos distintos abiertos
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public int openFiles() throws IOException {
         return decodeOpenFiles(request(FILES_OPEN,EMPTY,OPEN_FILES));
     }
 
+    /**
+     * Decodifica la cantidad de archivos abiertos.
+     *
+     * @param data bytes del intercambio
+     * @return la cantidad de archivos abiertos
+     * @throws IOException si falla la operación de entrada o salida
+     */
     static int decodeOpenFiles(byte[] data) throws IOException {
         if(data.length!=4) throw new Protocol();
         int files=ByteBuffer.wrap(data).getInt();
@@ -591,8 +1006,17 @@ public final class RuntimeClient implements AutoCloseable {
         return files;
     }
 
-    // ---- FS-F12 read-only views ----------------------------------------------------------
+    // FS-F12 — Consultas de sólo lectura.
 
+    /**
+     * Solicita un informe de inspección estructural.
+     *
+     * @param args argumentos de la llamada
+     * @param page página solicitada
+     * @return informe con sus campos ordenados
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     public Report inspection(List<String> args,int page) throws IOException {
         if(args.isEmpty() || args.size()>3) throw new IllegalArgumentException("Uso: inspectFS subcomando [argumentos]");
         var b=ByteBuffer.allocate(5+args.size()*(2+MAX_PATH));
@@ -601,30 +1025,72 @@ public final class RuntimeClient implements AutoCloseable {
         return Report.decode(request(INSPECT,used(b),REPORT));
     }
 
+    /**
+     * Solicita el informe de archivos abiertos.
+     *
+     * @return informe con sus campos ordenados
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public Report openReport() throws IOException {
         return Report.decode(request(OFT_REPORT,new byte[4],REPORT));
     }
 
+    /**
+     * Solicita los metadatos del recurso por ruta.
+     *
+     * @param path ruta virtual del recurso
+     * @param page página solicitada
+     * @return informe con sus campos ordenados
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public Report viewFcb(String path,int page) throws IOException {
         var b=ByteBuffer.allocate(6+MAX_PATH).putInt(page);
         putText(b,CharBuffer.wrap(path),MAX_PATH);
         return Report.decode(request(FCB_PAGE,used(b),REPORT));
     }
 
+    /**
+     * Solicita el informe global de almacenamiento.
+     *
+     * @return informe con sus campos ordenados
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public Report info() throws IOException {
         return Report.decode(request(INFO,EMPTY,REPORT));
     }
 
+    /**
+     * Solicita la primera página de metadatos del FCB.
+     *
+     * @param path ruta virtual del recurso
+     * @return informe con sus campos ordenados
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public Report viewFcb(String path) throws IOException {
         return Report.decode(request(VIEW_FCB,pathPayload(path),REPORT));
     }
 
+    /**
+     * Codifica una ruta para la solicitud.
+     *
+     * @param path ruta virtual del recurso
+     * @return bytes de una ruta para la solicitud
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private static byte[] pathPayload(String path) throws IOException {
         var b=ByteBuffer.allocate(2+MAX_PATH);
         putText(b,CharBuffer.wrap(path),MAX_PATH);
         return used(b);
     }
 
+    /**
+     * Codifica una ruta con su flag de operación.
+     *
+     * @param recursive indica si se incluyen descendientes
+     * @param path ruta virtual del recurso
+     * @return bytes de una ruta con su flag de operación
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private static byte[] flaggedPath(boolean recursive,String path) throws IOException {
         var b=ByteBuffer.allocate(1+2+MAX_PATH);
         b.put((byte)(recursive ? 1 : 0));
@@ -632,10 +1098,24 @@ public final class RuntimeClient implements AutoCloseable {
         return used(b);
     }
 
+    /**
+     * Solicita cambiar el CWD de la Session.
+     *
+     * @param path ruta virtual del recurso
+     * @return contexto de la Session
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public Context setCwd(String path) throws IOException {
         var b=ByteBuffer.allocate(4098); putText(b,CharBuffer.wrap(path),4096);
         return context(request(SET_CWD,used(b),SESSION));
     }
+    /**
+     * Obtiene el contexto de trabajo actual.
+     *
+     * @param data bytes del intercambio
+     * @return contexto de la Session
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private Context context(byte[] data) throws IOException {
         var b=ByteBuffer.wrap(data);
         var c=new Context(uuid(b),Byte.toUnsignedInt(b.get()),b.getInt(),b.getInt(),b.getInt());
@@ -645,6 +1125,15 @@ public final class RuntimeClient implements AutoCloseable {
         }
         return c;
     }
+    /**
+     * Envía una solicitud y valida la respuesta correspondiente.
+     *
+     * @param type tipo que selecciona la operación
+     * @param data bytes del intercambio
+     * @param response tipo de respuesta esperado
+     * @return payload validado de la respuesta
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private synchronized byte[] request(int type,byte[] data,int response) throws IOException {
         try {
             if(last==Long.MAX_VALUE) throw new Protocol();
@@ -661,11 +1150,21 @@ public final class RuntimeClient implements AutoCloseable {
         catch(Protocol e) { RuntimeWire.close(socket); throw e; }
         catch(IOException e) {
             RuntimeWire.close(socket);
-            // Current OSIP requests mutate only connection-local state. OSFB has a separate receipt.
+            // OSFB dispone de un recibo independiente para el bootstrap.
             throw new IOException("IPC_LOST",e);
         }
         finally { Arrays.fill(data,(byte)0); }
     }
+    /**
+     * Solicita el fin de la Session.
+     *
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void exit() throws IOException { try { request(EXIT,EMPTY,OK); } finally { close(); } }
+    /**
+     * Cierra la conexión del cliente.
+     *
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void close() throws IOException { socket.close(); }
 }

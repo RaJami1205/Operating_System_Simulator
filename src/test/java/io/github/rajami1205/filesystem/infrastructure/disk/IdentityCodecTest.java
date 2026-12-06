@@ -1,3 +1,7 @@
+/*
+ * Contrasta las identidades persistidas con golden bytes y comprueba derivación de credenciales y
+ * precedencia de DAC.
+ */
 package io.github.rajami1205.filesystem.infrastructure.disk;
 
 import io.github.rajami1205.filesystem.infrastructure.security.Passwords;
@@ -12,6 +16,7 @@ class IdentityCodecTest {
     private final DiskGeometry g = new DiskGeometry(1 << 20, 512);
     private final HexFormat hex = HexFormat.of();
 
+    /** Contrasta el registro de usuario con golden bytes y valida sus campos. */
     @Test void userGoldenBytesAndValidation() {
         byte[] golden = new byte[512];
         Arrays.fill(golden, 0, 256, (byte) 7);
@@ -40,6 +45,7 @@ class IdentityCodecTest {
         assertThrows(IllegalArgumentException.class, () -> IdentityCodec.user(g, free, 0));
     }
 
+    /** Contrasta el registro de grupo con golden bytes. */
     @Test void groupGoldenBytes() {
         byte[] golden = new byte[512];
         byte[] head = hex.parseHex("010000000200000003000000646576");
@@ -60,6 +66,7 @@ class IdentityCodecTest {
         assertThrows(IllegalArgumentException.class, () -> IdentityCodec.group(g, golden, 1));
     }
 
+    /** Comprueba un vector PBKDF2 conocido y los límites de la contraseña. */
     @Test void knownPbkdf2VectorAndInputBoundaries() {
         byte[] salt = hex.parseHex("000102030405060708090a0b0c0d0e0f");
         byte[] hash = hex.parseHex("3bc37118e625093e9b79ed08930ea7af7389591233fdd92dddf369371e60dbc0");
@@ -85,6 +92,7 @@ class IdentityCodecTest {
             assertThrows(IllegalArgumentException.class, () -> new Group(2, name, 0));
     }
 
+    /** Verifica precedencia del propietario y grupos efectivos en DAC. */
     @Test void dacOwnerPrecedenceAndEffectiveGroups() {
         for (int mode = 0; mode < 64; mode++) {
             Fcb f = new Fcb(Fcb.Type.DIRECTORY, mode, 1, 3, 2, 0, -1, 0, 0, 0);
@@ -99,6 +107,14 @@ class IdentityCodecTest {
         check(member, new Fcb(Fcb.Type.DIRECTORY, 005, 1, 2, 1, 0, -1, 0, 0, 0), 5, true);
     }
 
+    /**
+     * Comprueba el resultado de autorización para el escenario.
+     *
+     * @param user usuario cuyos permisos se evalúan
+     * @param fcb registro del recurso
+     * @param mask bits de permiso exigidos
+     * @param expected valor esperado
+     */
     private void check(User user, Fcb fcb, int mask, boolean expected) {
         if (expected) assertDoesNotThrow(() -> user.require(fcb, mask));
         else assertThrows(SecurityException.class, () -> user.require(fcb, mask));

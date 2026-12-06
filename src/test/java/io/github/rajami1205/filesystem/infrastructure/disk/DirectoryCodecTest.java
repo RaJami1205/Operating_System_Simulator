@@ -1,3 +1,7 @@
+/*
+ * Contrasta el codec D03 con secuencias binarias independientes y rechaza nombres y entradas
+ * estructuralmente inválidos.
+ */
 package io.github.rajami1205.filesystem.infrastructure.disk;
 
 import io.github.rajami1205.filesystem.model.disk.*;
@@ -8,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class DirectoryCodecTest {
     final DiskGeometry geometry = new DiskGeometry(1 << 20, 512);
 
+    /** Contrasta entradas alineadas con bytes Little Endian independientes. */
     @Test void independentLittleEndianSequence() {
         var entries = List.of(new DirectoryEntry(2, "é"), new DirectoryEntry(1, " a "));
         byte[] golden = HexFormat.of().parseHex("0200000002000000c3a90000010000000300000020612000");
@@ -23,6 +28,7 @@ class DirectoryCodecTest {
             assertThrows(IllegalArgumentException.class, () -> DirectoryCodec.decode(Arrays.copyOf(golden, length), geometry));
     }
 
+    /** Comprueba nombres estrictos y límites estructurales. */
     @Test void strictNamesAndStructuralBounds() {
         String max = "é".repeat(127) + " ";
         var entry = new DirectoryEntry(1, max);

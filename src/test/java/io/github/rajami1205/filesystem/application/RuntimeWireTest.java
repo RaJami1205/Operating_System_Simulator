@@ -1,3 +1,7 @@
+/*
+ * Contrasta frames OSIP, Handshake y discovery con golden bytes, streams fragmentados y
+ * vencimientos controlados.
+ */
 package io.github.rajami1205.filesystem.application;
 
 import java.io.*;
@@ -15,12 +19,25 @@ class RuntimeWireTest {
     final HexFormat hex=HexFormat.of();
     final UUID disk=UUID.fromString("00010203-0405-0607-0809-0a0b0c0d0e0f");
     final UUID instance=UUID.fromString("10111213-1415-1617-1819-1a1b1c1d1e1f");
+    /**
+     * Contrasta los frames con golden bytes y lecturas fragmentadas.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void goldenFramesAndFragmentation() throws Exception {
         byte[] golden=hex.parseHex("4f5349500001000d0000000000000007000000040002c3a9");
         var out=new ByteArrayOutputStream();
         send(out,SET_CWD,7,hex.parseHex("0002c3a9"));
         assertArrayEquals(golden,out.toByteArray());
         var fragmented=new ByteArrayInputStream(golden) {
+            /**
+             * Entrega el tramo fragmentado del stream de prueba.
+             *
+             * @param b buffer de datos binarios
+             * @param p ruta local que se consulta
+             * @param n valor numérico que se procesa
+             * @return número de bytes leídos o indicador de EOF
+             */
             public synchronized int read(byte[] b,int p,int n) { return super.read(b,p,Math.min(n,1)); }
         };
         try(var f=read(fragmented,6,7,t->t==SET_CWD)) { assertEquals("é",text(f.payload(),4096)); }
@@ -39,6 +56,11 @@ class RuntimeWireTest {
         assertThrows(IOException.class,()->chars(ByteBuffer.wrap(hex.parseHex("0001ff")),512));
         assertThrows(Protocol.class,()->end(ByteBuffer.allocate(1)));
     }
+    /**
+     * Comprueba golden bytes y límites de frames de comandos.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void commandFramesGoldenBytesAndBounds() throws Exception {
         byte[] golden=hex.parseHex("4f53495000010013000000000000000900000008"+"000670726f666573");
         var out=new ByteArrayOutputStream();
@@ -59,6 +81,7 @@ class RuntimeWireTest {
         assertThrows(Protocol.class,()->size(PASSWD,1577));
         assertThrows(Protocol.class,()->size(21,0));
     }
+    /** Verifica la vinculación de pruebas criptográficas independientes. */
     @Test void independentProofsAndBindings() {
         byte[] secret=new byte[32],cn=new byte[32],sn=new byte[32];
         for(int i=0;i<32;i++) secret[i]=(byte)i;
@@ -71,6 +94,11 @@ class RuntimeWireTest {
             assertFalse(Arrays.equals(server,proof((byte)0x53,d,cn,sn)));
         }
     }
+    /**
+     * Contrasta los anuncios y el pipe privado con golden bytes.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void discoveryAndPrivatePipeGoldenBytes() throws Exception {
         String ids="000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
         var path=Path.of("v");
@@ -102,6 +130,12 @@ class RuntimeWireTest {
         assertEquals(3,lost.result);
         assertEquals("OUTCOME_UNKNOWN",lost.getMessage());
     }
+    /**
+     * Comprueba reemplazo atómico protegido y cleanup selectivo.
+     *
+     * @param dir directorio del escenario
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void protectedAtomicReplacementAndSelectiveCleanup(@TempDir Path dir) throws Exception {
         Path path=dir.toRealPath().resolve("v.fs");
         try(var a=new Discovery(path,disk,instance,1,1,nonce());
@@ -112,6 +146,12 @@ class RuntimeWireTest {
         }
     }
 
+    /**
+     * Verifica que un sistema sin protección compatible impide publicar.
+     *
+     * @param dir directorio del escenario
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void unsupportedFilesystemDoesNotPublishDiscovery(@TempDir Path dir) throws Exception {
         var uri=java.net.URI.create("jar:"+dir.resolve("unsupported.zip").toUri());
         try(var zip=FileSystems.newFileSystem(uri,Map.of("create","true"));
@@ -122,6 +162,12 @@ class RuntimeWireTest {
         }
     }
 
+    /**
+     * Comprueba el rechazo del peer con Handshake inválido.
+     *
+     * @param variant variante del caso de prueba
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings={"wrongSecret","wrongInstance","replay","reflection"})
     void peerCannotCompleteInvalidHandshake(String variant) throws Exception {
@@ -152,6 +198,12 @@ class RuntimeWireTest {
         }
     }
 
+    /**
+     * Verifica exclusión entre vencimiento y confirmación final.
+     *
+     * @param expireDuringWrite indica si vence el plazo durante la escritura
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
     void deadlineAndFinalOkHaveOneWinner(boolean expireDuringWrite) throws Exception {
@@ -163,6 +215,11 @@ class RuntimeWireTest {
             var resume = new CountDownLatch(1);
             var output = new FilterOutputStream(accepted.getOutputStream()) {
                 int flushes;
+                /**
+                 * Inyecta el evento previsto al vaciar el stream.
+                 *
+                 * @throws IOException si falla la operación de entrada o salida
+                 */
                 public void flush() throws IOException {
                     if (++flushes == 2) {
                         finalFlush.countDown();
@@ -173,8 +230,24 @@ class RuntimeWireTest {
                 }
             };
             try (var transport = new Socket() {
+                /**
+                 * Obtiene el stream de entrada del socket simulado.
+                 *
+                 * @return stream de lectura del proceso
+                 * @throws IOException si falla la operación de entrada o salida
+                 */
                 public InputStream getInputStream() throws IOException { return accepted.getInputStream(); }
+                /**
+                 * Obtiene el stream de salida del socket simulado.
+                 *
+                 * @return stream de escritura del proceso
+                 */
                 public OutputStream getOutputStream() { return output; }
+                /**
+                 * Cierra el socket utilizado en el escenario.
+                 *
+                 * @throws IOException si falla la operación de entrada o salida
+                 */
                 public void close() throws IOException { accepted.close(); super.close(); }
             }) {
                 long limit = deadline(8);
@@ -201,6 +274,11 @@ class RuntimeWireTest {
         }
     }
 
+    /**
+     * Comprueba que un endpoint sin verificar recibe únicamente HELLO.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void unverifiedEndpointReceivesOnlyHello() throws Exception {
         try(var listener=new ServerSocket(0,1,Discovery.LOOPBACK);
             var client=new Socket(Discovery.LOOPBACK,listener.getLocalPort()); var server=listener.accept();

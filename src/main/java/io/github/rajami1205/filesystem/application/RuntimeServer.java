@@ -1,3 +1,7 @@
+/*
+ * Mantiene las Sessions y la Open File Table de un volumen montado. Coordina admisión, identidad,
+ * acceso concurrente y cierre al desconectar clientes.
+ */
 package io.github.rajami1205.filesystem.application;
 
 import io.github.rajami1205.filesystem.model.disk.CapacityExceeded;
@@ -12,7 +16,10 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.locks.ReentrantLock;
 import static io.github.rajami1205.filesystem.application.RuntimeWire.*;
 
-/** One instance owns admission, connection contexts and all volatile handles on one mounted disk. */
+/**
+ * Una instancia controla admisión, contextos de conexión y handles volátiles sobre un único
+ * volumen montado.
+ */
 final class RuntimeServer implements AutoCloseable {
     enum Life { STARTING, INITIALIZING, READY, STOPPING, TERMINATED, FAULTED }
     enum State { CONNECTED, UNAUTHENTICATED, COMMAND, READER, EDITOR, CLOSED }
@@ -32,7 +39,17 @@ final class RuntimeServer implements AutoCloseable {
         int listOffset;
         String listPath;
         boolean listRecursive;
+        /**
+         * Asocia una nueva Session al socket admitido.
+         *
+         * @param socket conexión con el peer
+         */
         Session(Socket socket) { this.socket=socket; }
+        /**
+         * Codifica el contexto de la Session para el cliente.
+         *
+         * @return bytes del contexto de la Session para el cliente
+         */
         byte[] snapshot() {
             var b=ByteBuffer.allocate(29); uuid(b,id);
             return b.put((byte)state.ordinal()).putInt(actor.uid()).putInt(home).putInt(cwd).array();
@@ -50,6 +67,11 @@ final class RuntimeServer implements AutoCloseable {
     private boolean published;
     private Life life=Life.STARTING;
 
+    /**
+     * Captura el estado del Runtime bajo su lock.
+     *
+     * @return estado capturado para la operación
+     */
     Snapshot snapshot() {
         lock.lock();
         try {
@@ -59,6 +81,13 @@ final class RuntimeServer implements AutoCloseable {
         } finally { lock.unlock(); }
     }
 
+    /**
+     * Configura el servidor para el volumen montado y la instancia indicada.
+     *
+     * @param fs File System montado
+     * @param instance UUID de la instancia del Runtime
+     * @throws IOException si falla la operación de entrada o salida
+     */
     RuntimeServer(OperationalFileSystem fs,UUID instance) throws IOException {
         this.fs=fs;
         life=Life.INITIALIZING;
@@ -69,6 +98,11 @@ final class RuntimeServer implements AutoCloseable {
             discovery=new Discovery(owner.path(),owner.uuid(),instance,ProcessHandle.current().pid(),listener.getLocalPort(),nonce());
         } catch(IOException | RuntimeException e) { RuntimeWire.close(listener); throw e; }
     }
+    /**
+     * Publica el anuncio de la instancia.
+     *
+     * @throws IOException si falla la operación de entrada o salida
+     */
     void publish() throws IOException {
         lock.lock();
         try {
@@ -81,6 +115,11 @@ final class RuntimeServer implements AutoCloseable {
             }));
         } finally { lock.unlock(); }
     }
+    /**
+     * Acepta conexiones y coordina el cierre de la instancia.
+     *
+     * @throws IOException si falla la operación de entrada o salida
+     */
     void serve() throws IOException {
         while(!listener.isClosed()) {
             Socket socket;
@@ -91,7 +130,12 @@ final class RuntimeServer implements AutoCloseable {
             Thread.startVirtualThread(()->handle(session));
         }
     }
-    // One bounded rejection on the acceptor, with no extra worker or admission slot.
+    // El acceptor envía un rechazo acotado sin reservar otro worker o slot.
+    /**
+     * Rechaza la conexión pendiente.
+     *
+     * @param socket conexión con el peer
+     */
     private void reject(Socket socket) {
         int code;
         lock.lock();
@@ -102,9 +146,15 @@ final class RuntimeServer implements AutoCloseable {
         try(socket; var hello=read(socket.getInputStream(),0,0,t->t==HELLO)) {
             send(socket.getOutputStream(),ERROR,hello.id(),RuntimeClient.error(code,0));
         } catch(IOException ignored) {
-            // A partial HELLO cannot be correlated safely.
+            // Un HELLO parcial carece de correlación segura.
         } finally { cancel.cancel(false); }
     }
+    /**
+     * Reserva capacidad para una conexión entrante.
+     *
+     * @param socket conexión con el peer
+     * @return Session asociada a la conexión
+     */
     Session admit(Socket socket) {
         lock.lock();
         try {
@@ -117,11 +167,21 @@ final class RuntimeServer implements AutoCloseable {
             return s;
         } finally { lock.unlock(); }
     }
+    /**
+     * Solicita la parada del servidor.
+     *
+     * @param fault indica si la parada se debe a un fallo
+     */
     private void stop(boolean fault) {
         life=fault ? Life.FAULTED : Life.STOPPING;
         RuntimeWire.close(listener);
         for(Session s:sessions) RuntimeWire.close(s.socket);
     }
+    /**
+     * Retira la conexión y libera sus handles.
+     *
+     * @param s Session de la conexión
+     */
     void disconnect(Session s) {
         lock.lock();
         try {
@@ -134,11 +194,27 @@ final class RuntimeServer implements AutoCloseable {
             }
         } finally { lock.unlock(); RuntimeWire.close(s.socket); }
     }
+    /**
+     * Comprueba que la Session permite la operación.
+     *
+     * @param s Session de la conexión
+     * @throws RuntimeClient.Failure si el Runtime rechaza la solicitud
+     */
     private void check(Session s) throws RuntimeClient.Failure {
         if(fs.faulted()) { stop(true); throw new RuntimeClient.Failure(STORAGE_FAULTED,0); }
         if(life!=Life.READY || !sessions.contains(s) || s.socket.isClosed())
             throw new RuntimeClient.Failure(RUNTIME_STOPPING,0);
     }
+    /**
+     * Adquiere un handle compatible con el estado de apertura.
+     *
+     * @param s Session de la conexión
+     * @param path ruta virtual del recurso
+     * @param write indica si se requiere escritura
+     * @return handle de la conexión
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws SecurityException si el Actor carece del acceso requerido
+     */
     Handle acquire(Session s,String path,boolean write) throws IOException {
         lock.lock();
         try {
@@ -151,6 +227,14 @@ final class RuntimeServer implements AutoCloseable {
             handles.put(h.id(),h); return h;
         } finally { lock.unlock(); }
     }
+    /**
+     * Busca el handle asociado a la conexión.
+     *
+     * @param s Session de la conexión
+     * @param id UUID del handle
+     * @return handle de la conexión
+     * @throws SecurityException si el Actor carece del acceso requerido
+     */
     Handle lookup(Session s,UUID id) {
         lock.lock();
         try {
@@ -159,11 +243,24 @@ final class RuntimeServer implements AutoCloseable {
             return h;
         } finally { lock.unlock(); }
     }
+    /**
+     * Libera el handle de la conexión propietaria.
+     *
+     * @param s Session de la conexión
+     * @param id UUID del handle
+     */
     void release(Session s,UUID id) {
         lock.lock();
         try { if(handles.containsKey(id)) { lookup(s,id); handles.remove(id); } }
         finally { lock.unlock(); }
     }
+    /**
+     * Comprueba si el estado de la Session admite el tipo de solicitud.
+     *
+     * @param state estado de la Session
+     * @param t tipo de solicitud
+     * @return true si el estado de la Session permite la solicitud
+     */
     private static boolean permitted(State state,int t) {
         if(t==EXIT) return true;
         if(state==State.UNAUTHENTICATED) return t==LOGIN;
@@ -175,18 +272,42 @@ final class RuntimeServer implements AutoCloseable {
                 || t==OPEN_READ || t==OPEN_EDIT || t==FILES_OPEN
                 || resourceOperation(t) || view(t);
     }
+    /**
+     * Reconoce los tipos de solicitud de informes.
+     *
+     * @param type tipo que selecciona la operación
+     * @return true para una solicitud de informe
+     */
     private static boolean view(int type) {
         return type==INFO || type==VIEW_FCB || type==INSPECT || type==FCB_PAGE || type==OFT_REPORT;
     }
+    /**
+     * Reconoce solicitudes de operaciones sobre recursos.
+     *
+     * @param type tipo que selecciona la operación
+     * @return true para operaciones sobre recursos
+     */
     private static boolean resourceOperation(int type) {
         return type==LIST_PAGE || type==MKDIR || type==TOUCH || type==LIST || type==REMOVE || type==MOVE || type==WHEREIS
                 || type==LINK || type==CHMOD || type==CHOWN || type==CHGRP;
     }
+    /**
+     * Clasifica las solicitudes que mutan el volumen.
+     *
+     * @param type tipo que selecciona la operación
+     * @return true si la solicitud modifica el estado persistente
+     */
     private static boolean mutation(int type) {
         return type==USERADD || type==GROUPADD || type==PASSWD
                 || type==MKDIR || type==TOUCH || type==REMOVE || type==MOVE
                 || type==LINK || type==CHMOD || type==CHOWN || type==CHGRP || type==SAVE;
     }
+    /**
+     * Determina el tipo de respuesta a la solicitud.
+     *
+     * @param requestType tipo del frame recibido
+     * @return tipo OSIP de la respuesta
+     */
     private static int replyType(int requestType) {
         if(requestType==EXIT || mutation(requestType)) return OK;
         if(requestType==GET_PROFILE) return PROFILE;
@@ -200,13 +321,29 @@ final class RuntimeServer implements AutoCloseable {
         if(view(requestType)) return REPORT;
         return SESSION;
     }
-    /** Validates the session under the Runtime lock and returns its Actor; the KDF then runs unlocked. */
+    /**
+     * Obtiene el Actor autenticado de la conexión. Valida la Session bajo el lock del Runtime. La KDF
+     * se ejecuta fuera del lock.
+     *
+     * @param s Session de la conexión
+     * @param type tipo que selecciona la operación
+     * @return identidad autenticada
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private OperationalFileSystem.Actor actorFor(Session s,int type) throws IOException {
         return coordinate(s,()->{
             if(!permitted(s.state,type)) throw new Protocol();
             return s.actor;
         });
     }
+    /**
+     * Coordina la creación del usuario y sus credenciales.
+     *
+     * @param s Session de la conexión
+     * @param b buffer de datos binarios
+     * @return payload de confirmación del alta
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private byte[] createUser(Session s,ByteBuffer b) throws IOException {
         String username=text(b,MAX_NAME);
         String group=text(b,MAX_NAME);
@@ -225,6 +362,14 @@ final class RuntimeServer implements AutoCloseable {
             if(confirmation!=null) Arrays.fill(confirmation,'\0');
         }
     }
+    /**
+     * Coordina el cambio de contraseña de la Session.
+     *
+     * @param s Session de la conexión
+     * @param b buffer de datos binarios
+     * @return payload de confirmación del cambio
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private byte[] changePassword(Session s,ByteBuffer b) throws IOException {
         String target=text(b,MAX_NAME);
         char[] current=chars(b,MAX_PASSWORD);
@@ -243,6 +388,13 @@ final class RuntimeServer implements AutoCloseable {
             if(confirmation!=null) Arrays.fill(confirmation,'\0');
         }
     }
+    /**
+     * Codifica el perfil autorizado.
+     *
+     * @param s Session de la conexión
+     * @return bytes del perfil autorizado
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private byte[] profile(Session s) throws IOException {
         var profile=fs.profile(s.actor,s.cwd);
         var b=ByteBuffer.allocate(34+130+4+34+66+4098);
@@ -254,6 +406,15 @@ final class RuntimeServer implements AutoCloseable {
         putText(b,CharBuffer.wrap(profile.cwdPath()),MAX_PATH);
         return used(b);
     }
+    /**
+     * Procesa la solicitud bajo las reglas de la Session.
+     *
+     * @param s Session de la conexión
+     * @param type tipo que selecciona la operación
+     * @param b buffer de datos binarios
+     * @return payload de la respuesta a la solicitud
+     * @throws IOException si falla la operación de entrada o salida
+     */
     byte[] execute(Session s,int type,ByteBuffer b) throws IOException {
         if(type==LOGIN || type==SWITCH_IDENTITY) {
             String name=text(b,32); char[] password=chars(b,512);
@@ -301,7 +462,16 @@ final class RuntimeServer implements AutoCloseable {
             return type==EXIT ? EMPTY : s.snapshot();
         });
     }
-    /** Runs under the Runtime lock, so the OFT and CWD snapshot match what the storage sees. */
+    /**
+     * Despacha las operaciones de recursos. El lock mantiene coherentes la Open File Table, los CWD y
+     * la operación de almacenamiento.
+     *
+     * @param s Session de la conexión
+     * @param type tipo que selecciona la operación
+     * @param b buffer de datos binarios
+     * @return payload de respuesta a la operación sobre recursos
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private byte[] runResourceOperation(Session s,int type,ByteBuffer b) throws IOException {
         switch(type) {
             case MKDIR -> {
@@ -376,7 +546,17 @@ final class RuntimeServer implements AutoCloseable {
             default -> throw new Protocol();
         }
     }
-    /** Runs under the Runtime lock: the handle, the session state and the storage read stay consistent. */
+    /**
+     * Atiende lecturas, guardados y operaciones sobre handles. El lock mantiene coherentes el handle,
+     * la Session y la lectura del almacenamiento.
+     *
+     * @param s Session de la conexión
+     * @param type tipo que selecciona la operación
+     * @param b buffer de datos binarios
+     * @return payload correspondiente a la operación sobre el handle
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws SecurityException si el Actor carece del acceso requerido
+     */
     private byte[] runFileAccess(Session s,int type,ByteBuffer b) throws IOException {
         switch(type) {
             case OPEN_READ, OPEN_EDIT -> {
@@ -419,7 +599,18 @@ final class RuntimeServer implements AutoCloseable {
             default -> throw new Protocol();
         }
     }
-    /** Runs under the Runtime lock, so the snapshot and the Runtime state it shows agree. */
+    /**
+     * Despacha las consultas de inspección. El lock permite que la vista refleje el mismo estado del
+     * Runtime.
+     *
+     * @param s Session de la conexión
+     * @param type tipo que selecciona la operación
+     * @param b buffer de datos binarios
+     * @return informe con sus campos ordenados
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws SecurityException si el Actor carece del acceso requerido
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     private Report runView(Session s,int type,ByteBuffer b) throws IOException {
         switch(type) {
             case OFT_REPORT -> {
@@ -482,7 +673,12 @@ final class RuntimeServer implements AutoCloseable {
             default -> throw new Protocol();
         }
     }
-    /** The open handles as they are now, for the open status viewFCB shows. */
+    /**
+     * Obtiene los handles visibles para la consulta. Handles vigentes para el estado de apertura de
+     * viewFCB.
+     *
+     * @return handles vigentes
+     */
     private List<FileSystemViews.OpenHandle> openHandles() {
         var openHandles=new ArrayList<FileSystemViews.OpenHandle>();
         for(Handle handle:handles.values()) {
@@ -490,7 +686,12 @@ final class RuntimeServer implements AutoCloseable {
         }
         return openHandles;
     }
-    /** Distinct files with at least one handle in any session, for every authenticated caller. */
+    /**
+     * Cuenta archivos distintos abiertos. Todo Actor autenticado puede consultar el número de
+     * archivos distintos con algún handle.
+     *
+     * @return archivos distintos abiertos
+     */
     private int openFileCount() {
         var files=new HashSet<Integer>();
         for(Handle handle:handles.values()) {
@@ -498,17 +699,35 @@ final class RuntimeServer implements AutoCloseable {
         }
         return files.size();
     }
-    // u32 distinct open files
+    // Cantidad u32 de archivos abiertos distintos.
+    /**
+     * Codifica la vista de la Open File Table.
+     *
+     * @param files número de archivos distintos abiertos
+     * @return bytes de la vista de la Open File Table
+     */
     static byte[] encodeOpenFiles(int files) {
         return ByteBuffer.allocate(4).putInt(files).array();
     }
+    /**
+     * Lee y valida la opción de recursión.
+     *
+     * @param b buffer de datos binarios
+     * @return true si se solicitó recursión
+     * @throws Protocol si los campos incumplen el formato OSIP
+     */
     private static boolean recursiveFlag(ByteBuffer b) throws Protocol {
         if(!b.hasRemaining()) throw new Protocol();
         int flags=Byte.toUnsignedInt(b.get());
         if(flags>1) throw new Protocol();
         return flags==1;
     }
-    /** Open handles and the CWD of every session, including the caller's own. */
+    /**
+     * Reúne los FCB abiertos y los CWD protegidos. Handles abiertos y CWD de todas las Sessions,
+     * incluida la del solicitante.
+     *
+     * @return recursos protegidos por handles o CWD
+     */
     private OperationalFileSystem.InUse inUse() {
         var openFiles=new HashSet<Integer>();
         for(var handle:handles.values()) {
@@ -520,9 +739,15 @@ final class RuntimeServer implements AutoCloseable {
         }
         return new OperationalFileSystem.InUse(openFiles,workingDirectories);
     }
-    // depth u16, flags u8 (bit 0 denied), D02 type u8, mode u16, owner, group, size i64, mtime i64, name,
-    // link target (empty unless a link)
+    // Profundidad u16, flags u8 (bit 0 para acceso denegado), tipo D02 u8, modo u16, propietario, grupo, tamaño i64, mtime i64, nombre,
+    // destino del link (vacío para los demás tipos).
     private static final int LISTED_FIXED=2+1+1+2+2+2+8+8+2+2;
+    /**
+     * Calcula el coste codificado de una fila.
+     *
+     * @param item fila del listado
+     * @return longitud de la fila codificada en bytes
+     */
     private static int listedBytes(OperationalFileSystem.Listed item) {
         return LISTED_FIXED + DirectoryEntry.utf8Length(item.owner(), MAX_NAME)
                 + DirectoryEntry.utf8Length(item.group(), MAX_NAME)
@@ -530,8 +755,20 @@ final class RuntimeServer implements AutoCloseable {
                 + DirectoryEntry.utf8Length(item.target(), MAX_PATH);
     }
 
-    int listingPageBytes = 64 * 1024; // Payload only; OSIP writes its fixed header separately.
+    int listingPageBytes = 64 * 1024; // Sólo el payload. OSIP escribe aparte su encabezado fijo.
 
+    /**
+     * Construye una página que cabe en el frame y valida la revisión.
+     *
+     * @param s Session de la conexión
+     * @param path ruta virtual del recurso
+     * @param recursive indica si se incluyen descendientes
+     * @param token cursor de continuación
+     * @param paged indica si se solicita paginación
+     * @return bytes de una página que cabe en el frame y valida la revisión
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     private byte[] listingPage(Session s,String path,boolean recursive,UUID token,boolean paged) throws IOException {
         int skip = 0;
         if (!token.equals(Bootstrap.ZERO)) {
@@ -545,6 +782,12 @@ final class RuntimeServer implements AutoCloseable {
             final List<OperationalFileSystem.Listed> rows = new ArrayList<>();
             int seen, bytes = paged ? 20 : 4;
             boolean more;
+            /**
+             * Acepta una fila mientras quede espacio en la página.
+             *
+             * @param row fila que se incorpora
+             * @return true si el recorrido puede continuar
+             */
             boolean accept(OperationalFileSystem.Listed row) {
                 if (seen++ < start) return true;
                 int size = listedBytes(row);
@@ -569,6 +812,14 @@ final class RuntimeServer implements AutoCloseable {
         return payload.array();
     }
 
+    /**
+     * Codifica el listado de recursos.
+     *
+     * @param items filas ordenadas
+     * @return bytes del listado de recursos
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     static byte[] encodeListing(List<OperationalFileSystem.Listed> items) throws IOException {
         int capacity=4;
         for (var item : items) capacity=Math.addExact(capacity,listedBytes(item));
@@ -589,6 +840,12 @@ final class RuntimeServer implements AutoCloseable {
         }
         return used(b);
     }
+    /**
+     * Codifica las coincidencias de búsqueda.
+     *
+     * @param search resultados de la búsqueda
+     * @return bytes de las coincidencias de búsqueda
+     */
     static byte[] encodeMatches(OperationalFileSystem.Search search) {
         int limit=8*1024*1024;
         int size=9;
@@ -613,8 +870,24 @@ final class RuntimeServer implements AutoCloseable {
         return b.array();
     }
     @FunctionalInterface
-    interface Operation<T> { T run() throws IOException; }
+    interface Operation<T> {
+        /**
+         * Ejecuta la tarea de atención a la conexión.
+         *
+         * @return resultado producido por la operación
+         * @throws IOException si falla la operación de entrada o salida
+         */
+        T run() throws IOException; }
 
+    /**
+     * Coordina el trabajo bajo el lock del Runtime.
+     *
+     * @param <T> tipo del resultado de la operación
+     * @param s Session de la conexión
+     * @param operation operación que se ejecuta
+     * @return resultado producido por la operación
+     * @throws IOException si falla la operación de entrada o salida
+     */
     <T> T coordinate(Session s,Operation<T> operation) throws IOException {
         lock.lock();
         try {
@@ -625,6 +898,11 @@ final class RuntimeServer implements AutoCloseable {
             lock.unlock();
         }
     }
+    /**
+     * Atiende el intercambio de frames del cliente.
+     *
+     * @param s Session de la conexión
+     */
     private void handle(Session s) {
         try {
             long last=handshake(s.socket,discovery,false,deadline(10));
@@ -639,25 +917,34 @@ final class RuntimeServer implements AutoCloseable {
                 }
             }
         } catch(IOException | RuntimeException ignored) {
-            // No secrets or transport details are emitted to other clients.
+            // Los demás clientes no reciben secretos ni detalles de transporte.
         } finally {
             lock.lock();
             try { if(fs.faulted()) stop(true); } finally { lock.unlock(); }
             disconnect(s);
         }
     }
+    /**
+     * Envía la respuesta a la solicitud.
+     *
+     * @param s Session de la conexión
+     * @param f frame recibido
+     * @param out destino de escritura
+     * @return indica si la conexión debe seguir atendiendo solicitudes
+     * @throws IOException si falla la operación de entrada o salida
+     */
     boolean respond(Session s, Frame f, OutputStream out) throws IOException {
         int reply=replyType(f.type());
         byte[] result;
         try { result=execute(s,f.type(),f.payload()); }
         catch(RuntimeClient.Failure e) {
-            if (e.code == STORAGE_FAULTED) return false; // check() already closed every transport.
+            if (e.code == STORAGE_FAULTED) return false; // La comprobación anterior ya cerró todos los transportes.
             reply=ERROR; result=e.payload();
         }
         catch(Protocol e) { throw e; }
         catch(IOException e) {
             if(!mutation(f.type())) throw e;
-            // A failed commit either rolled back (outcome 1) or faulted the storage (outcome 2).
+            // Un Commit fallido puede quedar restaurado (resultado 1) o dejar el almacenamiento FAULTED (resultado 2).
             boolean faulted=fs.faulted();
             reply=ERROR;
             result=faulted ? RuntimeClient.error(STORAGE_FAULTED,2) : RuntimeClient.error(RUNTIME_UNAVAILABLE,1);
@@ -684,6 +971,11 @@ final class RuntimeServer implements AutoCloseable {
         return f.type()!=EXIT;
     }
 
+    /**
+     * Cierra los recursos del servidor.
+     *
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void close() throws IOException {
         lock.lock();
         try {

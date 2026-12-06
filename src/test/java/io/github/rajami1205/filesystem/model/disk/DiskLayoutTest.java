@@ -1,9 +1,14 @@
+/*
+ * Prueba la geometría D01 en sus límites y la separación entre bloques dinámicos, metadata
+ * reservada y padding del bitmap.
+ */
 package io.github.rajami1205.filesystem.model.disk;
 
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class DiskLayoutTest {
+    /** Comprueba las regiones de la geometría predeterminada. */
     @Test void defaultRegions() {
         DiskGeometry g = new DiskGeometry(10L << 20, 512);
         assertArrayEquals(new int[]{2, 7, 71, 87, 727, 19753, 2560, 20480},
@@ -16,6 +21,7 @@ class DiskLayoutTest {
         assertFalse(bitmap.occupied(727));
     }
 
+    /** Verifica capacidades límite y alineación obligatoria. */
     @Test void boundariesAndAlignment() {
         for (int block : new int[]{512, 1024, 2048, 4096}) {
             for (long bytes : new long[]{1L << 20, 1L << 30}) {
@@ -38,8 +44,9 @@ class DiskLayoutTest {
             assertThrows(IllegalArgumentException.class, () -> new DiskGeometry(1L << 20, block));
     }
 
+    /** Comprueba bits dinámicos y padding de la Allocation Bitmap. */
     @Test void bitmapSeparatesDynamicBitsFromPadding() {
-        DiskGeometry g = new DiskGeometry((1L << 20) + 4096, 4096); // 257 blocks
+        DiskGeometry g = new DiskGeometry((1L << 20) + 4096, 4096); // 257 bloques.
         AllocationBitmap bitmap = AllocationBitmap.initial(g);
         byte[] bytes = bitmap.bytes();
         for (int id : new int[]{0, 7, 8}) assertTrue(bitmap.occupied(id));

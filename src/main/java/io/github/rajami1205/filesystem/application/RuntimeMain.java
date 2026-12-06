@@ -1,3 +1,7 @@
+/*
+ * Punto de entrada de la JVM propietaria. Adquiere el volumen y arranca el RuntimeServer después
+ * del intercambio de bootstrap.
+ */
 package io.github.rajami1205.filesystem.application;
 
 import java.io.*;
@@ -5,9 +9,15 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 
-/** Internal owner JVM. Only format startup uses stdout, for one private OSFR record. */
+/** JVM propietaria interna. Sólo el arranque de formato utiliza stdout para un registro privado OSFR. */
 public final class RuntimeMain {
+    /** Impide construir el punto de entrada del Runtime. */
     private RuntimeMain() {}
+    /**
+     * Procesa el bootstrap privado y sirve el volumen adquirido.
+     *
+     * @param args argumentos de la llamada
+     */
     public static void main(String[] args) {
         if(args.length!=2 || !(args[0].equals("mount") || args[0].equals("format"))) return;
         boolean format=args[0].equals("format");
@@ -44,11 +54,23 @@ public final class RuntimeMain {
             }
         }
     }
+    /**
+     * Clasifica el fallo de formato según el estado resultante.
+     *
+     * @param failure fallo que se debe conservar
+     * @return código del resultado de formato
+     */
     static int formatFailure(Exception failure) {
         if(failure instanceof FileAlreadyExistsException) return 1;
         if(Arrays.stream(failure.getSuppressed()).anyMatch(IndexedStorage.IndeterminateFormat.class::isInstance)) return 3;
         return 2;
     }
+    /**
+     * Comunica el resultado del arranque por el canal privado.
+     *
+     * @param result resultado observado
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private static void report(Bootstrap.Result result) throws IOException {
         try(var out=new FileOutputStream(FileDescriptor.out)) { result.write(out); }
     }

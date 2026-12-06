@@ -1,3 +1,7 @@
+/*
+ * Implementa la navegación de less sobre rangos del READ handle. Ajusta filas al terminal y
+ * conserva el acceso hasta salir.
+ */
 package io.github.rajami1205.filesystem.presentation;
 
 import io.github.rajami1205.filesystem.application.RuntimeClient;
@@ -14,15 +18,31 @@ import org.jline.utils.AttributedStyle;
 import org.jline.utils.InfoCmp.Capability;
 
 /**
- * Full-screen reader for less. Content is fetched in 64 KiB ranges only when the view needs it, and the
- * Runtime re-authorizes every range. A refused read keeps what was already shown and allows only q.
+ * Lector de less. Solicita rangos de 64 KiB bajo demanda y el Runtime reautoriza cada lectura.
+ * Un rechazo conserva lo mostrado y permite salir con q.
  */
 final class Pager {
     @FunctionalInterface
-    interface Source { byte[] read(long offset, int length) throws IOException; }
+    interface Source {
+        /**
+         * Lee un rango de contenido mediante el READ handle.
+         *
+         * @param offset desplazamiento inicial en bytes
+         * @param length longitud solicitada
+         * @return bytes del tramo solicitado
+         * @throws IOException si falla la operación de entrada o salida
+         */
+        byte[] read(long offset, int length) throws IOException; }
 
     @FunctionalInterface
-    interface LineInput { String ask(String prompt); }
+    interface LineInput {
+        /**
+         * Solicita la acción de navegación.
+         *
+         * @param prompt indicación de entrada para el usuario
+         * @return la acción de navegación
+         */
+        String ask(String prompt); }
 
     private enum Key { UP, DOWN, PAGE_UP, PAGE_DOWN, HOME, END, QUIT, NONE }
 
@@ -44,6 +64,14 @@ final class Pager {
     private boolean complete;
     private String notice;
 
+    /**
+     * Vincula el terminal con la fuente de contenido.
+     *
+     * @param terminal terminal de la Session
+     * @param title título visible
+     * @param source origen de la operación
+     * @param input entrada que se suministra
+     */
     Pager(Terminal terminal, String title, Source source, LineInput input) {
         this.terminal = terminal;
         this.title = title;
@@ -51,6 +79,11 @@ final class Pager {
         this.input = input;
     }
 
+    /**
+     * Selecciona la navegación compatible con el terminal.
+     *
+     * @throws IOException si falla la operación de entrada o salida
+     */
     void run() throws IOException {
         if (terminal.getType().startsWith(Terminal.TYPE_DUMB)) {
             runLineMode();
@@ -59,9 +92,15 @@ final class Pager {
         }
     }
 
-    // ---- Content -------------------------------------------------------------------------
+    // Contenido.
 
-    /** Fetches one more range. Returns false once the file is complete or a read was refused. */
+    /**
+     * Carga el siguiente rango sin perder caracteres UTF-8 divididos. Una vez completo el archivo o
+     * rechazada la lectura devuelve false.
+     *
+     * @return indica si se obtuvo otro tramo del archivo
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private boolean loadMore() throws IOException {
         if (complete) {
             return false;
@@ -94,13 +133,19 @@ final class Pager {
         return true;
     }
 
+    /** Finaliza la línea lógica acumulada. */
     private void finishLine() {
         String clean = Shell.sanitizeText(partialLine.toString()).replace("\t", " ".repeat(TAB_WIDTH));
         lines.add(clean);
         partialLine.setLength(0);
     }
 
-    /** Splits loaded lines into screen rows; a width change rebuilds them. */
+    /**
+     * Ajusta una línea a las columnas disponibles. Al cambiar el ancho se reconstruyen las filas
+     * visibles.
+     *
+     * @param width anchura del elemento
+     */
     private void wrap(int width) {
         if (width != rowsWidth) {
             rows.clear();
@@ -119,6 +164,13 @@ final class Pager {
         }
     }
 
+    /**
+     * Carga contenido hasta disponer de las filas solicitadas.
+     *
+     * @param needed cantidad de filas necesarias
+     * @param width anchura del elemento
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private void ensureRows(int needed, int width) throws IOException {
         wrap(width);
         while (rows.size() < needed && loadMore()) {
@@ -126,8 +178,13 @@ final class Pager {
         }
     }
 
-    // ---- Full screen ---------------------------------------------------------------------
+    // Pantalla completa.
 
+    /**
+     * Procesa navegación y salida explícita en pantalla completa.
+     *
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private void runFullScreen() throws IOException {
         Attributes saved = terminal.enterRawMode();
         terminal.puts(Capability.enter_ca_mode);
@@ -138,7 +195,7 @@ final class Pager {
             BindingReader reader = new BindingReader(terminal.reader());
             int top = 0;
             while (true) {
-                // shortcut: a resize is applied on the next key press; add a WINCH handler if it must be instant.
+                // El nuevo tamaño se aplica al recibir la siguiente tecla.
                 int width = Math.max(1, terminal.getWidth());
                 int page = Math.max(1, terminal.getHeight() - 1);
                 ensureRows(top + page, width);
@@ -171,6 +228,13 @@ final class Pager {
         }
     }
 
+    /**
+     * Dibuja la página visible.
+     *
+     * @param top primera fila visible
+     * @param page página solicitada
+     * @param width anchura del elemento
+     */
     private void render(int top, int page, int width) {
         PrintWriter out = terminal.writer();
         terminal.puts(Capability.clear_screen);
@@ -183,7 +247,7 @@ final class Pager {
             } else {
                 out.print("~");
             }
-            // Raw mode may disable output post-processing, so return the carriage explicitly.
+            // Raw Mode puede desactivar el procesamiento de salida y exige retorno de carro explícito.
             out.print("\r\n");
         }
         String range = rows.isEmpty() ? "0" : (top + 1) + "-" + Math.min(top + page, rows.size());
@@ -197,6 +261,11 @@ final class Pager {
         terminal.flush();
     }
 
+    /**
+     * Construye las asociaciones de teclas del lector.
+     *
+     * @return asociaciones de teclas disponibles
+     */
     private KeyMap<Key> keyMap() {
         var keys = new KeyMap<Key>();
         bind(keys, Key.UP, Capability.key_up, "\033[A", "\033OA");
@@ -211,7 +280,15 @@ final class Pager {
         return keys;
     }
 
-    /** Binds the terminal's own sequence for the key plus the common ANSI ones. */
+    /**
+     * Vincula la acción con las secuencias del terminal. Asocia la secuencia del terminal y las
+     * alternativas ANSI habituales.
+     *
+     * @param keys asociaciones de teclas
+     * @param key nombre del campo
+     * @param capability capacidad del terminal para la tecla
+     * @param sequences secuencias de entrada alternativas
+     */
     private void bind(KeyMap<Key> keys, Key key, Capability capability, String... sequences) {
         String fromTerminal = KeyMap.key(terminal, capability);
         if (fromTerminal != null && !fromTerminal.isEmpty()) {
@@ -220,8 +297,13 @@ final class Pager {
         keys.bind(key, sequences);
     }
 
-    // ---- Line mode (IDE console, redirected input) ---------------------------------------
+    // Modo de líneas para consolas o entrada redirigida.
 
+    /**
+     * Muestra páginas por líneas y espera la salida del lector.
+     *
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private void runLineMode() throws IOException {
         int page = terminal.getHeight() > 1 ? terminal.getHeight() - 1 : DUMB_PAGE;
         int width = terminal.getWidth() > 0 ? terminal.getWidth() : DUMB_WIDTH;
@@ -244,7 +326,7 @@ final class Pager {
                 }
                 terminal.flush();
                 while (!input.ask("q + Enter para salir: ").strip().equalsIgnoreCase("q")) {
-                    // The READ handle stays bound until quit or client EOF.
+                    // El READ handle permanece vinculado hasta salir o recibir EOF del cliente.
                 }
                 return;
             }

@@ -1,3 +1,7 @@
+/*
+ * Prueba formato, autenticación, DAC y operaciones de jerarquía contra imágenes reales y comprueba
+ * su persistencia y atomicidad.
+ */
 package io.github.rajami1205.filesystem.application;
 
 import io.github.rajami1205.filesystem.infrastructure.disk.VirtualDisk;
@@ -25,12 +29,28 @@ class OperationalFileSystemTest {
     final DiskGeometry g = new DiskGeometry(1 << 20, 512);
     final char[] pass = "sample secret 42!".toCharArray();
     final char[] next = "next account secret".toCharArray();
+    /**
+     * Resuelve la ruta de la imagen de prueba.
+     *
+     * @return ruta del archivo
+     */
     Path path() { return dir.resolve("volume.fs"); }
 
+    /**
+     * Formatea el volumen de prueba.
+     *
+     * @return File System abierto
+     * @throws IOException si falla la operación de entrada o salida
+     */
     OperationalFileSystem format() throws IOException {
         return OperationalFileSystem.format(path(), g, "vol", pass, pass);
     }
 
+    /**
+     * Comprueba persistencia del bootstrap y la gestión de identidades.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void bootstrapAndManagementAcrossReopen() throws Exception {
         OperationalFileSystem.Actor oldRoot;
         int home;
@@ -84,6 +104,11 @@ class OperationalFileSystemTest {
         }
     }
 
+    /**
+     * Verifica rechazo de formatos inválidos y rutas existentes.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void invalidFormatAndExistingPaths() throws Exception {
         assertThrows(IllegalArgumentException.class, () -> OperationalFileSystem.format(path(),g,"vol",pass,next));
         assertThrows(IllegalArgumentException.class, () -> OperationalFileSystem.format(path(),g,"é".repeat(33),pass,pass));
@@ -95,6 +120,12 @@ class OperationalFileSystemTest {
         assertArrayEquals(before, Files.readAllBytes(path()));
     }
 
+    /**
+     * Comprueba que un montaje rechazado conserva la imagen corrupta.
+     *
+     * @param defect defecto aislado por el escenario
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @ParameterizedTest
     @ValueSource(strings={"algorithm","iterations","duplicateUser","duplicateGroup","missingGroup","badOwner",
             "badGroup","homeSlot","sharedHome","homeOwner","homeLocation","systemGroup","rootGroupName"})
@@ -143,19 +174,24 @@ class OperationalFileSystemTest {
         try (var storage = IndexedStorage.open(path())) { storage.inspectHierarchy(); }
         var rejection = assertThrows(IllegalArgumentException.class, () -> OperationalFileSystem.mount(path()));
         if (defect.equals("badOwner")) assertEquals("Inactive FCB owner or group", rejection.getMessage());
-        // Each fixture changes only one of the name, HOME and membership inputs to this earlier check.
+        // Cada fixture altera sólo un dato entre nombre, HOME y pertenencia para aislar el rechazo.
         if (defect.equals("duplicateUser") || defect.equals("sharedHome"))
             assertEquals("Invalid user membership, name or HOME", rejection.getMessage());
         assertArrayEquals(before, Files.readAllBytes(path()));
     }
 
+    /**
+     * Verifica que agotar las tablas conserva la atomicidad de altas.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void tableCapacityHasNoPartialAccountOrGroup() throws Exception {
         try (var fs = format()) {
             var root = fs.authenticate("root",pass);
             for (int gid = 2; gid < 64; gid++) assertEquals(gid, fs.createGroup(root,"g" + gid).gid());
         }
-        // Fill ordinary accounts with independent homes using the same approved on-disk
-        // credential fixture, avoiding 127 redundant 600000-iteration derivations.
+        // Las cuentas ordinarias tienen HOMEs distintos y reutilizan la credencial binaria aprobada
+        // para evitar 127 derivaciones redundantes de 600000 iteraciones.
         try (var storage = IndexedStorage.open(path())) {
             for (int uid = 1; uid < 128; uid++)
                 assertEquals(uid + 2, storage.linkChild(2,"u" + uid,Fcb.Type.DIRECTORY,070,uid,1,new byte[0]).id());
@@ -180,6 +216,11 @@ class OperationalFileSystemTest {
         assertArrayEquals(before,Files.readAllBytes(path()));
     }
 
+    /**
+     * Comprueba el límite de staging y los timestamps atómicos del HOME.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void operationalWriteHonorsBudgetAndAtomicHomeTimestamps() throws Exception {
         var geometry = new DiskGeometry(32L << 20,4096);
         long created;
@@ -204,6 +245,12 @@ class OperationalFileSystemTest {
         }
     }
 
+    /**
+     * Verifica el estado residual tras fallos en las fases de formato.
+     *
+     * @param phase fase en la que se inyecta el fallo
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @ParameterizedTest
     @ValueSource(strings={"bootstrapWrite","bootstrapFlush","bootstrapRestoreFlush","validation","publishWrite","publishFlush","restore","restoreFlush"})
     void formatFailurePhases(String phase) throws Exception {
@@ -250,6 +297,12 @@ class OperationalFileSystemTest {
         assertThrows(FileAlreadyExistsException.class, this::format);
     }
 
+    /**
+     * Comprueba Rollback conjunto del usuario y su HOME.
+     *
+     * @param fault indica si la parada se debe a un fallo
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @ParameterizedTest
     @ValueSource(booleans={false,true})
     void userAndHomeRollback(boolean fault) throws Exception {
@@ -275,6 +328,11 @@ class OperationalFileSystemTest {
         assertArrayEquals(before, Files.readAllBytes(path()));
     }
 
+    /**
+     * Verifica rechazo de autenticaciones obsoletas y Actors ajenos.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void staleAuthenticationAndForeignAuthorities() throws Exception {
         try (var ignored = format()) { }
         var paused = new CountDownLatch(1);
@@ -304,6 +362,11 @@ class OperationalFileSystemTest {
         }
     }
 
+    /**
+     * Comprueba cambios autorizados de atributos y permisos en ancestros.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void mutableModesGroupsAndAncestorTraversal() throws Exception {
         int home;
         try (var fs = format()) {
@@ -314,8 +377,8 @@ class OperationalFileSystemTest {
         try (var disk = VirtualDisk.open(path())) {
             byte[] table = disk.readBlock(g.fcbStart());
             ByteBuffer b = ByteBuffer.wrap(table).order(ByteOrder.LITTLE_ENDIAN);
-            b.putShort(2,(short)055); // Mutable root mode still permits listing.
-            b.putShort(2 * 128 + 2,(short)070); // revoke /user traversal for ordinary users
+            b.putShort(2,(short)055); // El modo modificado de root aún permite listar.
+            b.putShort(2 * 128 + 2,(short)070); // Revoca el recorrido de /user para usuarios ordinarios.
             b.putInt(home * 128 + 12,2);
             disk.writeBlock(g.fcbStart(),table);
         }
@@ -331,6 +394,11 @@ class OperationalFileSystemTest {
         assertArrayEquals(before, Files.readAllBytes(path()));
     }
 
+    /**
+     * Distingue autorización del recorrido y acceso final.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void authorizedTraversalAndFinalAccessAreSeparate() throws Exception {
         int file;
         try (var fs = format()) {
@@ -361,16 +429,36 @@ class OperationalFileSystemTest {
         assertArrayEquals(before,Files.readAllBytes(path()));
     }
 
-    // ---- FS-F08 resource operations ------------------------------------------------------
+    // FS-F08 — Operaciones sobre recursos.
 
+    /**
+     * Obtiene nombres de los resultados del listado.
+     *
+     * @param items filas ordenadas
+     * @return textos en orden
+     */
     static List<String> names(List<OperationalFileSystem.Listed> items) {
         return items.stream().map(item -> "  ".repeat(item.depth()) + item.name() + (item.denied() ? " !" : "")).toList();
     }
 
+    /**
+     * Obtiene el identificador del recurso.
+     *
+     * @param fs File System montado
+     * @param actor identidad autenticada del solicitante
+     * @param path ruta virtual del recurso
+     * @return el identificador del recurso
+     * @throws IOException si falla la operación de entrada o salida
+     */
     static int id(OperationalFileSystem fs, OperationalFileSystem.Actor actor, String path) throws IOException {
         return fs.listing(actor, 0, path, false).getFirst().fcb().id();
     }
 
+    /**
+     * Comprueba autorización, atomicidad y persistencia de operaciones sobre recursos.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void resourceOperationsAreAuthorizedAtomicAndPersistent() throws Exception {
         var none = OperationalFileSystem.InUse.NONE;
         int home;
@@ -381,7 +469,7 @@ class OperationalFileSystemTest {
             var alice = fs.authenticate("alice", pass);
             var bob = fs.authenticate("bob", pass);
 
-            // mkdir is all-or-nothing and later paths may use directories created earlier in the call.
+            // mkdir aplica todo el lote o nada. Las rutas posteriores pueden usar sus directorios anteriores.
             fs.makeDirectories(alice, home, List.of("docs", "docs/old", "src"));
             assertThrows(DirectoryHierarchy.AlreadyExists.class, () -> fs.makeDirectories(alice, home, List.of("new", "docs")));
             assertThrows(DirectoryHierarchy.AlreadyExists.class, () -> fs.makeDirectories(alice, home, List.of("x", "x")));
@@ -393,7 +481,7 @@ class OperationalFileSystemTest {
             assertEquals(070, docs.mode());
             assertEquals(1, docs.owner());
 
-            // touch never overwrites; listing puts directories first, then names.
+            // touch conserva los archivos existentes. El listado ordena por directorio y después por nombre.
             fs.create(alice, home, "docs/b.txt", Fcb.Type.FILE);
             fs.create(alice, home, "docs/a.txt", Fcb.Type.FILE);
             assertThrows(DirectoryHierarchy.AlreadyExists.class, () -> fs.create(alice, home, "docs/a.txt", Fcb.Type.FILE));
@@ -403,17 +491,17 @@ class OperationalFileSystemTest {
             assertThrows(SecurityException.class, () -> fs.listing(bob, 0, "/user/alice", false));
             assertEquals(List.of("alice !", "bob"), names(fs.listing(bob, 0, "/user", true)));
 
-            // whereis: exact name, sorted, inaccessible subtrees only counted.
+            // whereis compara el nombre exacto, ordena las rutas y sólo cuenta los subárboles inaccesibles.
             fs.create(alice, home, "src/a.txt", Fcb.Type.FILE);
             var found = fs.whereis(alice, home, "a.txt", ".");
             assertEquals(List.of("/user/alice/docs/a.txt", "/user/alice/src/a.txt"), found.paths());
             assertEquals(0, found.skipped());
             var hidden = fs.whereis(bob, 0, "a.txt", "/");
             assertEquals(List.of(), hidden.paths());
-            assertEquals(2, hidden.skipped()); // /root and /user/alice
+            assertEquals(2, hidden.skipped()); // /root y /user/alice.
             assertThrows(IllegalArgumentException.class, () -> fs.whereis(alice, home, "a/b", "."));
 
-            // mv renames or moves into an existing directory, never overwrites, never into itself.
+            // mv renombra o mueve a un directorio existente sin sobrescribir ni mover dentro de sí mismo.
             int moved = id(fs, alice, "/user/alice/docs/b.txt");
             fs.move(alice, home, "docs/b.txt", "src");
             fs.move(alice, home, "src/b.txt", "src/c.txt");
@@ -426,7 +514,7 @@ class OperationalFileSystemTest {
             assertThrows(OperationalFileSystem.ProtectedResource.class, () -> fs.move(root, 0, "/root", "/r"));
             assertThrows(SecurityException.class, () -> fs.move(bob, 0, "/user/alice/src", "/user/bob/src"));
 
-            // rm checks protection, open handles, CWDs and emptiness before changing anything.
+            // rm comprueba protección, handles, CWD y directorios vacíos antes de escribir.
             int old = fs.listing(alice, home, "docs", false).getFirst().fcb().id();
             int open = id(fs, alice, "/user/alice/docs/a.txt");
             assertThrows(DirectoryHierarchy.NotEmpty.class, () -> fs.remove(alice, home, "docs", false, none));
@@ -450,6 +538,7 @@ class OperationalFileSystemTest {
         }
     }
 
+    /** Verifica expansión de glob sobre nombres completos respetando mayúsculas. */
     @Test void globMatchesWholeNamesCaseSensitively() {
         var glob = OperationalFileSystem.globPattern("a*.T?t");
         assertTrue(glob.matcher("a.Txt").matches());
@@ -459,6 +548,11 @@ class OperationalFileSystemTest {
         assertTrue(OperationalFileSystem.globPattern("[x](y)+").matcher("[x](y)+").matches());
     }
 
+    /**
+     * Comprueba la restauración byte por byte de eliminaciones y movimientos fallidos.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void failedRemovalAndMoveRestoreEveryByte() throws Exception {
         try (var fs = format()) {
             var root = fs.authenticate("root", pass);
@@ -488,15 +582,24 @@ class OperationalFileSystemTest {
             fs.remove(root, 0, "/moved", true, OperationalFileSystem.InUse.NONE);
             assertEquals(List.of("a", "root", "user"), names(fs.listing(root, 0, "/", false)));
         }
-        // Remount runs the full physical and hierarchy validation: no orphan blocks or FCBs remain.
+        // El nuevo montaje valida la asignación y la jerarquía, incluidos bloques y FCB huérfanos.
         try (var fs = OperationalFileSystem.mount(path())) {
             assertEquals(List.of(), fs.listing(fs.authenticate("root", pass), 0, "/a", false));
         }
     }
 
-    // ---- FS-F09 links and permissions ----------------------------------------------------
+    // FS-F09 — Links y permisos.
 
-    /** The listing row of one resource, found in its parent directory. */
+    /**
+     * Busca la entrada requerida por el escenario. Localiza la fila de un recurso en el listado de su
+     * padre.
+     *
+     * @param fs File System montado
+     * @param actor identidad autenticada del solicitante
+     * @param path ruta virtual del recurso
+     * @return fila del listado
+     * @throws IOException si falla la operación de entrada o salida
+     */
     static OperationalFileSystem.Listed entry(OperationalFileSystem fs, OperationalFileSystem.Actor actor, String path)
             throws IOException {
         int slash = path.lastIndexOf('/');
@@ -508,6 +611,11 @@ class OperationalFileSystemTest {
                 .orElseThrow();
     }
 
+    /**
+     * Verifica permisos, atomicidad y persistencia de links y atributos.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void linksAndPermissionsAreAuthorizedAtomicAndPersistent() throws Exception {
         byte[] content = "hola".getBytes(StandardCharsets.UTF_8);
         var none = OperationalFileSystem.InUse.NONE;
@@ -524,7 +632,7 @@ class OperationalFileSystemTest {
             fs.create(alice, home, "docs/a.txt", Fcb.Type.FILE);
             fs.write(alice, home, "docs/a.txt", content);
 
-            // A relative target is resolved from the link's directory, not from the caller's CWD.
+            // El destino relativo parte del directorio del link aunque el Actor tenga otro CWD.
             fs.link(alice, home, "a.txt", "docs/l");
             assertThrows(DirectoryHierarchy.MissingEntry.class, () -> fs.link(alice, home, "docs/a.txt", "docs/l2"));
             assertArrayEquals(content, fs.read(alice, home, "docs/l", 0, content.length));
@@ -540,23 +648,23 @@ class OperationalFileSystemTest {
             assertThrows(DirectoryHierarchy.InvalidType.class, () -> fs.listing(alice, home, "docs/l/", false));
             assertThrows(DirectoryHierarchy.InvalidType.class, () -> fs.directory(alice, home, "docs/l"));
 
-            // chmod: owner or root only, follows the link, exactly six permission bits.
+            // chmod sólo admite al propietario o root, sigue el link y usa seis bits.
             assertThrows(SecurityException.class, () -> fs.changeMode(bob, 0, 077, "/user/alice"));
             assertThrows(IllegalArgumentException.class, () -> fs.changeMode(alice, home, 0100, "docs"));
             fs.changeMode(alice, home, 075, ".");
             fs.changeMode(alice, home, 075, "docs");
-            // Bob can traverse now, but the file is still 60, so he may not link to it.
+            // Bob ya puede atravesar el directorio pero el modo 60 del archivo le impide crear el link.
             assertThrows(SecurityException.class, () -> fs.link(bob, 0, "/user/alice/docs/a.txt", "/user/bob/la"));
             fs.changeMode(alice, home, 064, "docs/l");
             assertEquals(064, entry(fs, root, "/user/alice/docs/a.txt").fcb().mode());
             assertEquals(077, entry(fs, root, "/user/alice/docs/l").fcb().mode());
             fs.link(bob, 0, "/user/alice/docs/a.txt", "/user/bob/la");
             assertArrayEquals(content, fs.read(bob, 0, "/user/bob/la", 0, content.length));
-            // Following a link checks traversal along the target path every time.
+            // Cada resolución del link vuelve a comprobar el recorrido del destino.
             fs.changeMode(alice, home, 070, "docs");
             assertThrows(SecurityException.class, () -> fs.read(bob, 0, "/user/bob/la", 0, content.length));
 
-            // chgrp: an owner may choose only its own groups (primary or users); root any active group.
+            // El propietario sólo elige su grupo primario o users. Root puede elegir cualquier grupo activo.
             fs.create(carol, 0, "/user/carol/c.txt", Fcb.Type.FILE);
             assertThrows(SecurityException.class, () -> fs.changeGroup(carol, 0, "root", "/user/carol/c.txt", false));
             assertThrows(SecurityException.class, () -> fs.changeGroup(alice, home, "dev", "docs/a.txt", false));
@@ -564,9 +672,9 @@ class OperationalFileSystemTest {
             assertEquals(1, entry(fs, root, "/user/carol/c.txt").fcb().group());
             assertThrows(OperationalFileSystem.ProtectedResource.class, () -> fs.changeGroup(root, 0, "dev", "/user", false));
             assertThrows(DirectoryHierarchy.MissingEntry.class, () -> fs.changeGroup(root, 0, "nobody", "/user/alice", false));
-            fs.changeGroup(root, 0, "dev", "/user/alice", false); // a HOME's group may change
+            fs.changeGroup(root, 0, "dev", "/user/alice", false); // El grupo del HOME puede cambiar.
 
-            // chown: root only; acts on a link itself; a protected resource rejects everything.
+            // chown exige root y actúa sobre el link. Un recurso protegido invalida toda la operación.
             assertThrows(SecurityException.class, () -> fs.changeOwner(alice, home, "bob", "docs/a.txt", false));
             assertThrows(OperationalFileSystem.ProtectedResource.class, () -> fs.changeOwner(root, 0, "bob", "/user/alice", true));
             assertThrows(DirectoryHierarchy.MissingEntry.class, () -> fs.changeOwner(root, 0, "nobody", "/user/alice/docs", true));
@@ -574,7 +682,7 @@ class OperationalFileSystemTest {
             assertEquals(2, entry(fs, root, "/user/alice/docs/l").fcb().owner());
             assertEquals(1, entry(fs, root, "/user/alice/docs/a.txt").fcb().owner());
 
-            // Recursive changes validate every resource first: one foreign resource changes nothing.
+            // La comprobación previa de todo el subárbol evita cambios parciales ante un recurso ajeno.
             fs.changeGroup(root, 0, "root", "/user/alice/docs", false);
             assertThrows(SecurityException.class, () -> fs.changeGroup(alice, home, "users", "docs", true));
             assertEquals(0, entry(fs, root, "/user/alice/docs").fcb().group());
@@ -585,7 +693,7 @@ class OperationalFileSystemTest {
                 assertEquals(1, entry(fs, root, path).fcb().group());
             }
 
-            // A dangling link stays listable, cannot be followed and still holds its name.
+            // Un link roto sigue ocupando su nombre y puede listarse aunque falle su resolución.
             fs.remove(alice, home, "docs/a.txt", false, none);
             assertThrows(DirectoryHierarchy.DanglingLink.class, () -> fs.read(alice, home, "docs/l", 0, 1));
             assertThrows(DirectoryHierarchy.DanglingLink.class, () -> fs.changeMode(alice, home, 060, "docs/l"));
@@ -601,18 +709,23 @@ class OperationalFileSystemTest {
         }
     }
 
+    /**
+     * Comprueba el límite de resolución y el rechazo de ciclos.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void linkChainsAreLimitedAndLoopsDetected() throws Exception {
         try (var fs = format()) {
             var root = fs.authenticate("root", pass);
             fs.create(root, 0, "/f", Fcb.Type.FILE);
-            // Each link points at the previous one, so reading link n needs n resolutions.
+            // Cada link apunta al anterior. Leer el enésimo requiere resolver toda la cadena.
             int limit = DirectoryHierarchy.MAX_LINK_RESOLUTIONS;
             fs.link(root, 0, "f", "/l1");
             for (int n = 2; n <= limit + 1; n++) fs.link(root, 0, "l" + (n - 1), "/l" + n);
             assertEquals(0, fs.read(root, 0, "/l" + limit, 0, 0).length);
             assertThrows(DirectoryHierarchy.LinkLoop.class, () -> fs.read(root, 0, "/l" + (limit + 1), 0, 0));
             assertThrows(DirectoryHierarchy.LinkLoop.class, () -> fs.link(root, 0, "l" + (limit + 1), "/extra"));
-            // Replacing the file with a link to the last link closes a loop.
+            // Reemplazar el archivo por un link al último elemento cierra el ciclo.
             fs.remove(root, 0, "/f", false, OperationalFileSystem.InUse.NONE);
             assertThrows(DirectoryHierarchy.DanglingLink.class, () -> fs.read(root, 0, "/l1", 0, 0));
             fs.move(root, 0, "/l2", "/f");

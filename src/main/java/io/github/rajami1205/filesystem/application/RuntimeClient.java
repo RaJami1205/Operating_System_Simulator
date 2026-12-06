@@ -428,9 +428,9 @@ public final class RuntimeClient implements AutoCloseable {
         mutate(TOUCH,pathPayload(path));
     }
 
-    /** type uses the D02 codes: 1 FILE, 2 DIRECTORY, 3 SYMBOLIC_LINK. */
+    /** type uses the D02 codes: 1 FILE, 2 DIRECTORY, 3 SYMBOLIC_LINK; target is empty unless a link. */
     public record Listed(int depth,boolean denied,int type,int mode,String owner,String group,
-                         long size,long modified,String name) {}
+                         long size,long modified,String name,String target) {}
 
     public List<Listed> list(String path,boolean recursive) throws IOException {
         var b=ByteBuffer.wrap(request(LIST,flaggedPath(recursive,path),LISTING));
@@ -451,7 +451,9 @@ public final class RuntimeClient implements AutoCloseable {
             long size=b.getLong();
             long modified=b.getLong();
             String name=text(b,MAX_PATH);
-            items.add(new Listed(depth,flags==1,type,mode,owner,group,size,modified,name));
+            String target=text(b,MAX_PATH);
+            if(target.isEmpty()==(type==3)) throw new Protocol();
+            items.add(new Listed(depth,flags==1,type,mode,owner,group,size,modified,name,target));
         }
         end(b);
         return items;
@@ -485,6 +487,40 @@ public final class RuntimeClient implements AutoCloseable {
         }
         end(b);
         return new Search(paths,skipped,truncated==1);
+    }
+
+    // ---- FS-F09 links and permissions --------------------------------------------------
+
+    public void link(String target,String linkPath) throws IOException {
+        var b=ByteBuffer.allocate(2*(2+MAX_PATH));
+        putText(b,CharBuffer.wrap(target),MAX_PATH);
+        putText(b,CharBuffer.wrap(linkPath),MAX_PATH);
+        mutate(LINK,used(b));
+    }
+
+    /** mode is the six-bit owner/group mask, 0 to 63 (octal 00 to 77). */
+    public void changeMode(int mode,String path) throws IOException {
+        if(mode<0 || mode>077) throw new IllegalArgumentException("Invalid mode");
+        var b=ByteBuffer.allocate(1+2+MAX_PATH);
+        b.put((byte)mode);
+        putText(b,CharBuffer.wrap(path),MAX_PATH);
+        mutate(CHMOD,used(b));
+    }
+
+    public void changeOwner(String username,String path,boolean recursive) throws IOException {
+        mutate(CHOWN,namedPath(recursive,username,path));
+    }
+
+    public void changeGroup(String groupName,String path,boolean recursive) throws IOException {
+        mutate(CHGRP,namedPath(recursive,groupName,path));
+    }
+
+    private static byte[] namedPath(boolean recursive,String name,String path) throws IOException {
+        var b=ByteBuffer.allocate(1+2+MAX_NAME+2+MAX_PATH);
+        b.put((byte)(recursive ? 1 : 0));
+        putText(b,CharBuffer.wrap(name),MAX_NAME);
+        putText(b,CharBuffer.wrap(path),MAX_PATH);
+        return used(b);
     }
 
     private static byte[] pathPayload(String path) throws IOException {

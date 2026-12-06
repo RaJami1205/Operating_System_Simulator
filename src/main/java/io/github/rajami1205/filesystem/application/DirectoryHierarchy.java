@@ -5,6 +5,10 @@ import io.github.rajami1205.filesystem.infrastructure.disk.IndexedLayout;
 import io.github.rajami1205.filesystem.model.disk.*;
 import io.github.rajami1205.filesystem.model.identity.Identity.User;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 /** Operation-local structural view, built under IndexedStorage exclusion. */
@@ -13,8 +17,12 @@ final class DirectoryHierarchy {
     record Resolution(Fcb resource, String finalName) {}
     private record Visit(int id, int pathBytes) {}
 
+    /** Most links one resolution may follow before it is reported as a loop. */
+    static final int MAX_LINK_RESOLUTIONS = 40;
+
     final Fcb[] records;
     private final Map<Integer, List<DirectoryEntry>> directories = new HashMap<>();
+    private final Map<Integer, String> linkTargets = new HashMap<>();
 
     DirectoryHierarchy(IndexedLayout layout, DiskGeometry g, AllocationBitmap bitmap) throws IOException {
         records = layout.records();
@@ -31,6 +39,34 @@ final class DirectoryHierarchy {
             directories.put(dir.id(), entries);
             return entries;
         });
+        // Every active FCB is reachable here, so this decodes every link target exactly once.
+        for (Fcb fcb : records) {
+            if (fcb == null || fcb.type() != Fcb.Type.SYMBOLIC_LINK) continue;
+            if (fcb.size() < 1 || fcb.size() > 4096) throw new IllegalArgumentException("Invalid link size");
+            var chain = layout.traverse(fcb, bitmap, directoryBlocks);
+            setLinkTarget(fcb.id(), layout.read(chain, 0, (int) fcb.size()));
+        }
+    }
+
+    /** Decodes and stores a link payload: 1 to 4096 bytes of strict UTF-8. */
+    void setLinkTarget(int id, byte[] content) {
+        if (content.length < 1 || content.length > 4096) throw new IllegalArgumentException("Invalid link size");
+        try {
+            String target = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(content))
+                    .toString();
+            linkTargets.put(id, target);
+        } catch (CharacterCodingException malformed) {
+            throw new IllegalArgumentException("Invalid link target encoding");
+        }
+    }
+
+    String linkTarget(int id) {
+        String target = linkTargets.get(id);
+        if (target == null) throw new IllegalArgumentException("Not a symbolic link");
+        return target;
     }
 
     @FunctionalInterface
@@ -78,9 +114,8 @@ final class DirectoryHierarchy {
         return directories.get(id);
     }
 
+    /** A link is never traversed as a directory: links may only point to regular files. */
     private static void requireDirectory(Fcb fcb) {
-        if (fcb.type() == Fcb.Type.SYMBOLIC_LINK)
-            throw new UnsupportedOperationException("Symbolic-link traversal is not implemented");
         if (fcb.type() != Fcb.Type.DIRECTORY) throw new InvalidType();
     }
 
@@ -112,6 +147,12 @@ final class DirectoryHierarchy {
     static final class NotEmpty extends IllegalArgumentException {
         NotEmpty() { super("Nonempty directory"); }
     }
+    static final class DanglingLink extends IllegalArgumentException {
+        DanglingLink() { super("Symbolic link target does not exist"); }
+    }
+    static final class LinkLoop extends IllegalArgumentException {
+        LinkLoop() { super("Too many symbolic link resolutions"); }
+    }
 
     void remove(int parent, DirectoryEntry entry) {
         Fcb child = active(entry.child());
@@ -120,6 +161,7 @@ final class DirectoryHierarchy {
         entries(parent).remove(entry);
         records[child.id()] = null;
         directories.remove(child.id());
+        linkTargets.remove(child.id());
     }
 
     /** Relinks an existing resource under moved.parent() with a new name; its FCB and content stay. */
@@ -213,9 +255,33 @@ final class DirectoryHierarchy {
                 current = active(entry.child());
             }
         }
-        if (trailing && actor != null) actor.require(current, 1);
-        if (trailing || mode == Mode.FOLLOW_FINAL_LINK && current.type() == Fcb.Type.SYMBOLIC_LINK)
+        if (trailing) {
+            if (actor != null) actor.require(current, 1);
             requireDirectory(current);
+        }
+        if (mode == Mode.FOLLOW_FINAL_LINK && current.type() == Fcb.Type.SYMBOLIC_LINK)
+            current = follow(current, actor);
         return new Resolution(current, null);
+    }
+
+    /**
+     * Follows a final link to the regular file it names. A relative target starts at the link's
+     * own directory, never at the caller's CWD, and each step applies the caller's traversal checks.
+     */
+    private Fcb follow(Fcb link, User actor) {
+        var seen = new BitSet(records.length);
+        Fcb current = link;
+        while (current.type() == Fcb.Type.SYMBOLIC_LINK) {
+            if (seen.get(current.id()) || seen.cardinality() >= MAX_LINK_RESOLUTIONS) throw new LinkLoop();
+            seen.set(current.id());
+            try {
+                current = traverse(current.parent(), linkTarget(current.id()), Mode.NO_FOLLOW_FINAL_LINK, actor).resource();
+            } catch (MissingEntry missing) {
+                throw new DanglingLink();
+            }
+        }
+        // A target replaced by a directory after the link was created is rejected, not traversed.
+        if (current.type() != Fcb.Type.FILE) throw new InvalidType();
+        return current;
     }
 }

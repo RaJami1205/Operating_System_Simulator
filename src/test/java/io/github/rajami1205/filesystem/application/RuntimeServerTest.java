@@ -383,12 +383,80 @@ class RuntimeServerTest {
         }
     }
 
+    // ---- FS-F09 links and permissions ----------------------------------------------------
+
+    static byte[] named(int flags,String name,String path) throws IOException {
+        var b=ByteBuffer.allocate(1+34+4098);
+        b.put((byte)flags);
+        putText(b,CharBuffer.wrap(name),MAX_NAME);
+        putText(b,CharBuffer.wrap(path),MAX_PATH);
+        return used(b);
+    }
+    static byte[] moded(int mode,String path) throws IOException {
+        var b=ByteBuffer.allocate(1+4098);
+        b.put((byte)mode);
+        putText(b,CharBuffer.wrap(path),MAX_PATH);
+        return used(b);
+    }
+
+    @Test void linkAndPermissionOperationsMapRejections() throws Exception {
+        try(var fs=create()) {
+            fs.create(fs.authenticate("root",pass),0,"/f",Fcb.Type.FILE);
+        }
+        try(var fs=OperationalFileSystem.mount(path()); var server=new RuntimeServer(fs,UUID.randomUUID())) {
+            server.publish();
+            var a=session(server,"root");
+            try {
+                // A relative target starts at the link's directory, here "/".
+                assertEquals(0,errorCode(server,a,LINK,bytes(texts("f","/a"))));
+                assertEquals(0,errorCode(server,a,LINK,bytes(texts("/a","/b"))));
+                assertEquals(ALREADY_EXISTS,errorCode(server,a,LINK,bytes(texts("/f","/a"))));
+                assertEquals(INVALID_TYPE,errorCode(server,a,LINK,bytes(texts("/user","/c"))));
+                assertEquals(NOT_FOUND,errorCode(server,a,LINK,bytes(texts("/missing","/c"))));
+
+                // chmod follows the whole chain to /f; chown and chgrp act on the link itself.
+                assertEquals(0,errorCode(server,a,CHMOD,moded(064,"/b")));
+                assertEquals(064,fs.listing(a.actor,0,"/f",false).getFirst().fcb().mode());
+                // Root's resources start in group root (0).
+                assertEquals(0,errorCode(server,a,CHGRP,named(0,"users","/b")));
+                assertEquals(1,fs.listing(a.actor,0,"/b",false).getFirst().fcb().group());
+                assertEquals(0,fs.listing(a.actor,0,"/f",false).getFirst().fcb().group());
+                assertEquals(PROTECTED,errorCode(server,a,CHOWN,named(1,"root","/user")));
+                assertEquals(PROTECTED,errorCode(server,a,CHGRP,named(0,"users","/root")));
+                assertEquals(NOT_FOUND,errorCode(server,a,CHGRP,named(0,"nobody","/f")));
+                assertEquals(NOT_FOUND,errorCode(server,a,CHOWN,named(0,"nobody","/f")));
+
+                assertEquals(0,errorCode(server,a,REMOVE,flagged(0,"/f")));
+                assertEquals(DANGLING_LINK,errorCode(server,a,CHMOD,moded(060,"/b")));
+                // /b now takes the name /f, so /a -> /f -> /a is a loop.
+                assertEquals(0,errorCode(server,a,MOVE,bytes(texts("/b","/f"))));
+                assertEquals(LINK_LOOP,errorCode(server,a,CHMOD,moded(060,"/a")));
+                try(var listing=reply(server,a,LIST,flagged(0,"/a"))) {
+                    var b=listing.payload();
+                    assertEquals(1,b.getInt());
+                    b.position(b.position()+6); // depth, flags, type, mode
+                    text(b,MAX_NAME); text(b,MAX_NAME);
+                    b.position(b.position()+16);
+                    assertEquals("/a",text(b,MAX_PATH));
+                    assertEquals("f",text(b,MAX_PATH));
+                }
+                assertThrows(Protocol.class,()->server.execute(a,CHMOD,ByteBuffer.wrap(moded(64,"/a"))));
+                assertThrows(Protocol.class,()->server.execute(a,CHOWN,ByteBuffer.wrap(named(2,"root","/a"))));
+            } finally { server.disconnect(a); }
+        }
+    }
+
     @Test void listingRecordGoldenBytes() throws Exception {
         var fcb=new Fcb(Fcb.Type.FILE,060,5,1,1,3,-1,0,0,7);
-        var item=new OperationalFileSystem.Listed(1,"a",fcb,"u","users",false);
+        var item=new OperationalFileSystem.Listed(1,"a",fcb,"u","users",false,"");
+        var linkFcb=new Fcb(Fcb.Type.SYMBOLIC_LINK,077,6,1,1,3,9,1,0,7);
+        var link=new OperationalFileSystem.Listed(0,"l",linkFcb,"u","users",false,"f");
         byte[] expected=HexFormat.of().parseHex(
-                "00000001"+"0001"+"00"+"01"+"0030"+"000175"+"00057573657273"
-                +"0000000000000000"+"0000000000000007"+"000161");
-        assertArrayEquals(expected,RuntimeServer.encodeListing(List.of(item)));
+                "00000002"
+                +"0001"+"00"+"01"+"0030"+"000175"+"00057573657273"
+                +"0000000000000000"+"0000000000000007"+"000161"+"0000"
+                +"0000"+"00"+"03"+"003f"+"000175"+"00057573657273"
+                +"0000000000000001"+"0000000000000007"+"00016c"+"000166");
+        assertArrayEquals(expected,RuntimeServer.encodeListing(List.of(item,link)));
     }
 }

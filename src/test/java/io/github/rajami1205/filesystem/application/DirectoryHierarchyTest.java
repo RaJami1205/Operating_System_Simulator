@@ -4,6 +4,7 @@ import io.github.rajami1205.filesystem.infrastructure.disk.DirectoryCodec;
 import io.github.rajami1205.filesystem.infrastructure.disk.VirtualDisk;
 import io.github.rajami1205.filesystem.model.disk.*;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.*;
 import java.util.*;
@@ -55,16 +56,18 @@ class DirectoryHierarchyTest {
             s.initializeRoot();
             int d = child(s, 0, " D ", DIRECTORY).id();
             int f = child(s, d, "é", FILE).id();
-            int link = child(s, d, "link", SYMBOLIC_LINK).id();
+            // A relative target starts at the link's own directory.
+            int link = s.linkChild(d, "link", SYMBOLIC_LINK, 077, 1, 1, "é".getBytes(StandardCharsets.UTF_8)).id();
             assertEquals("/ D /é", s.absolutePath(f));
             assertEquals(f, s.resolve(d, "./..// D /é", FOLLOW_FINAL_LINK).resource().id());
             assertEquals(d, s.resolve(999, "// D ///", FOLLOW_FINAL_LINK).resource().id());
             for (String root : List.of("/", "///", "/../../"))
                 assertEquals(0, s.resolve(d, root, FOLLOW_FINAL_LINK).resource().id());
             assertEquals(link, s.resolve(d, "link", NO_FOLLOW_FINAL_LINK).resource().id());
-            assertThrows(UnsupportedOperationException.class, () -> s.resolve(d, "link", FOLLOW_FINAL_LINK));
+            assertEquals(f, s.resolve(0, "/ D /link", FOLLOW_FINAL_LINK).resource().id());
+            // Links point only to regular files, so they are never traversed as directories.
             for (String path : List.of("link/", "link/..", "link/file"))
-                assertThrows(UnsupportedOperationException.class, () -> s.resolve(d, path, NO_FOLLOW_FINAL_LINK));
+                assertThrows(DirectoryHierarchy.InvalidType.class, () -> s.resolve(d, path, NO_FOLLOW_FINAL_LINK));
             for (String path : List.of("", "É", "é/", "é/.", "é/..", "/missing/../x"))
                 assertThrows(IllegalArgumentException.class, () -> s.resolve(d, path, FOLLOW_FINAL_LINK));
             var parent = s.resolve(d, "../ D /new", RESOLVE_PARENT);

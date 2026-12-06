@@ -49,6 +49,14 @@ class CommandLineTest {
         assertThrows(IllegalArgumentException.class, () -> CommandLine.arguments(List.of("-r", "x"), Set.of(), recursive));
     }
 
+    @Test void chmodModeIsExactlyTwoOctalDigits() {
+        assertEquals(075, Shell.parseMode("75"));
+        assertEquals(0, Shell.parseMode("00"));
+        assertEquals("rw-r-- 64", Shell.modeText(Shell.parseMode("64")));
+        for (String invalid : List.of("7", "750", "78", "x5", "", "+7"))
+            assertThrows(IllegalArgumentException.class, () -> Shell.parseMode(invalid));
+    }
+
     @Test void controlCharactersAreSanitizedForDisplay() {
         assertEquals("a?b?c", Shell.sanitize("a\u001Bb\u009Bc"));
     }

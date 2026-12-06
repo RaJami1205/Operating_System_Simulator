@@ -1,6 +1,7 @@
 package io.github.rajami1205.filesystem.application;
 
 import io.github.rajami1205.filesystem.model.disk.CapacityExceeded;
+import io.github.rajami1205.filesystem.model.disk.DirectoryEntry;
 import io.github.rajami1205.filesystem.model.disk.Fcb;
 import java.io.*;
 import java.net.*;
@@ -164,11 +165,13 @@ final class RuntimeServer implements AutoCloseable {
                 || resourceOperation(t);
     }
     private static boolean resourceOperation(int type) {
-        return type==MKDIR || type==TOUCH || type==LIST || type==REMOVE || type==MOVE || type==WHEREIS;
+        return type==MKDIR || type==TOUCH || type==LIST || type==REMOVE || type==MOVE || type==WHEREIS
+                || type==LINK || type==CHMOD || type==CHOWN || type==CHGRP;
     }
     private static boolean mutation(int type) {
         return type==USERADD || type==GROUPADD || type==PASSWD
-                || type==MKDIR || type==TOUCH || type==REMOVE || type==MOVE;
+                || type==MKDIR || type==TOUCH || type==REMOVE || type==MOVE
+                || type==LINK || type==CHMOD || type==CHOWN || type==CHGRP;
     }
     private static int replyType(int requestType) {
         if(requestType==EXIT || mutation(requestType)) return OK;
@@ -319,6 +322,30 @@ final class RuntimeServer implements AutoCloseable {
                 end(b);
                 return encodeMatches(fs.whereis(s.actor,s.cwd,name,path));
             }
+            case LINK -> {
+                String target=text(b,MAX_PATH);
+                String link=text(b,MAX_PATH);
+                end(b);
+                fs.link(s.actor,s.cwd,target,link);
+                return EMPTY;
+            }
+            case CHMOD -> {
+                int mode=Byte.toUnsignedInt(b.get());
+                if(mode>077) throw new Protocol();
+                String path=text(b,MAX_PATH);
+                end(b);
+                fs.changeMode(s.actor,s.cwd,mode,path);
+                return EMPTY;
+            }
+            case CHOWN, CHGRP -> {
+                boolean recursive=recursiveFlag(b);
+                String name=text(b,MAX_NAME);
+                String path=text(b,MAX_PATH);
+                end(b);
+                if(type==CHOWN) fs.changeOwner(s.actor,s.cwd,name,path,recursive);
+                else fs.changeGroup(s.actor,s.cwd,name,path,recursive);
+                return EMPTY;
+            }
             default -> throw new Protocol();
         }
     }
@@ -340,10 +367,15 @@ final class RuntimeServer implements AutoCloseable {
         }
         return new OperationalFileSystem.InUse(openFiles,workingDirectories);
     }
-    // depth u16, flags u8 (bit 0 denied), D02 type u8, mode u16, owner, group, size i64, mtime i64, name
-    private static final int LISTED_FIXED=2+1+1+2+2+2+8+8+2;
+    // depth u16, flags u8 (bit 0 denied), D02 type u8, mode u16, owner, group, size i64, mtime i64, name,
+    // link target (empty unless a link)
+    private static final int LISTED_FIXED=2+1+1+2+2+2+8+8+2+2;
     static byte[] encodeListing(List<OperationalFileSystem.Listed> items) throws IOException {
-        int capacity=4+items.size()*(LISTED_FIXED+MAX_NAME*2+MAX_ENTRY_NAME)+MAX_PATH;
+        int linkBytes=0;
+        for(var item:items) {
+            linkBytes+=DirectoryEntry.utf8Length(item.target(),MAX_PATH);
+        }
+        int capacity=4+items.size()*(LISTED_FIXED+MAX_NAME*2+MAX_ENTRY_NAME)+MAX_PATH+linkBytes;
         var b=ByteBuffer.allocate(capacity);
         b.putInt(items.size());
         for(var item:items) {
@@ -356,6 +388,7 @@ final class RuntimeServer implements AutoCloseable {
             b.putLong(item.fcb().size());
             b.putLong(item.fcb().modified());
             putText(b,CharBuffer.wrap(item.name()),MAX_PATH);
+            putText(b,CharBuffer.wrap(item.target()),MAX_PATH);
         }
         return used(b);
     }
@@ -446,7 +479,9 @@ final class RuntimeServer implements AutoCloseable {
         catch(OperationalFileSystem.ResourceOpen e) { reply=ERROR; result=RuntimeClient.error(FILE_IN_USE,0); }
         catch(OperationalFileSystem.DirectoryInUse e) { reply=ERROR; result=RuntimeClient.error(CWD_IN_USE,0); }
         catch(CapacityExceeded e) { reply=ERROR; result=RuntimeClient.error(NO_SPACE,0); }
-        catch(DirectoryHierarchy.InvalidType | UnsupportedOperationException e) { reply=ERROR; result=RuntimeClient.error(INVALID_TYPE,0); }
+        catch(DirectoryHierarchy.DanglingLink e) { reply=ERROR; result=RuntimeClient.error(DANGLING_LINK,0); }
+        catch(DirectoryHierarchy.LinkLoop e) { reply=ERROR; result=RuntimeClient.error(LINK_LOOP,0); }
+        catch(DirectoryHierarchy.InvalidType e) { reply=ERROR; result=RuntimeClient.error(INVALID_TYPE,0); }
         catch(IllegalArgumentException e) { reply=ERROR; result=RuntimeClient.error(INVALID_REQUEST,0); }
         send(out,reply,f.id(),result);
         return f.type()!=EXIT;

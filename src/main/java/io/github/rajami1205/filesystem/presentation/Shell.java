@@ -86,7 +86,15 @@ final class Shell {
                 new Command("mv", "mv source destination", "Mueve o renombra sin sobrescribir",
                         Availability.MOUNTED, 2, 2, Set.of(), Set.of(), this::mv),
                 new Command("whereis", "whereis filename [search_path]", "Busca un nombre exacto",
-                        Availability.MOUNTED, 1, 2, Set.of(), Set.of(), this::whereis));
+                        Availability.MOUNTED, 1, 2, Set.of(), Set.of(), this::whereis),
+                new Command("ln", "ln target_path link_path", "Crea un link a un archivo (relativo al link)",
+                        Availability.MOUNTED, 2, 2, Set.of(), Set.of(), this::ln),
+                new Command("chmod", "chmod mode path", "Cambia permisos: 2 dígitos dueño/grupo (dueño o root)",
+                        Availability.MOUNTED, 2, 2, Set.of(), Set.of(), this::chmod),
+                new Command("chown", "chown [-R] username path", "Cambia el dueño (solo root)",
+                        Availability.MOUNTED, 2, 2, Set.of(), Set.of("-R"), this::chown),
+                new Command("chgrp", "chgrp [-R] groupname path", "Cambia el grupo (root o dueño)",
+                        Availability.MOUNTED, 2, 2, Set.of(), Set.of("-R"), this::chgrp));
     }
 
     // ---- Session start -------------------------------------------------------------------
@@ -362,6 +370,9 @@ final class Shell {
                 AttributedStyle.CYAN);
         for (RuntimeClient.Listed item : items) {
             String name = "  ".repeat(item.depth()) + sanitize(item.name()) + (item.type() == 2 ? "/" : "");
+            if (item.type() == 3) {
+                name += " -> " + sanitize(item.target());
+            }
             if (item.denied()) {
                 name += "  [sin acceso: contenido omitido]";
             }
@@ -429,6 +440,45 @@ final class Shell {
         }
     }
 
+    private void ln(CommandLine.Arguments arguments) throws IOException {
+        String target = arguments.positional().get(0);
+        String link = arguments.positional().get(1);
+        client.link(target, link);
+        printSuccess("Link creado: " + sanitize(link) + " -> " + sanitize(target));
+    }
+
+    private void chmod(CommandLine.Arguments arguments) throws IOException {
+        String modeText = arguments.positional().get(0);
+        String path = arguments.positional().get(1);
+        int mode = parseMode(modeText);
+        client.changeMode(mode, path);
+        printSuccess("Permisos de " + sanitize(path) + ": " + modeText(mode));
+    }
+
+    /** Exactly two octal digits, owner then group, for example "75". */
+    static int parseMode(String text) {
+        if (!text.matches("[0-7]{2}")) {
+            throw new IllegalArgumentException("el modo debe tener exactamente dos dígitos del 0 al 7 (ej. 75)");
+        }
+        int owner = text.charAt(0) - '0';
+        int group = text.charAt(1) - '0';
+        return (owner << 3) | group;
+    }
+
+    private void chown(CommandLine.Arguments arguments) throws IOException {
+        String username = arguments.positional().get(0);
+        String path = arguments.positional().get(1);
+        client.changeOwner(username, path, arguments.flags().contains("-R"));
+        printSuccess("Dueño de " + sanitize(path) + ": " + sanitize(username));
+    }
+
+    private void chgrp(CommandLine.Arguments arguments) throws IOException {
+        String groupName = arguments.positional().get(0);
+        String path = arguments.positional().get(1);
+        client.changeGroup(groupName, path, arguments.flags().contains("-R"));
+        printSuccess("Grupo de " + sanitize(path) + ": " + sanitize(groupName));
+    }
+
     // ---- Input and output ----------------------------------------------------------------
 
     String ask(String question) {
@@ -492,6 +542,8 @@ final class Shell {
             case 14 -> "recurso protegido del sistema o HOME registrado";
             case 15 -> "el directorio es el directorio actual de una sesión";
             case 16 -> "espacio, tabla o límite de transacción (32 MiB) insuficiente";
+            case 17 -> "el link apunta a un recurso que ya no existe";
+            case 18 -> "demasiados links encadenados o un ciclo de links (máx. 40)";
             default -> "error " + failure.code;
         };
         String outcome = switch (failure.outcome) {

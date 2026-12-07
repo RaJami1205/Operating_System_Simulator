@@ -1,3 +1,7 @@
+/*
+ * Analiza la línea de comandos del shell y separa opciones y argumentos preservando comillas y
+ * comodines para sus consumidores.
+ */
 package io.github.rajami1205.filesystem.presentation;
 
 import java.util.ArrayList;
@@ -8,14 +12,22 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Splits a command line into tokens. Single and double quotes group text, there are no escape
- * characters, and glob characters pass unchanged. No pipes, redirection or expansion.
+ * Separa tokens respetando comillas simples y dobles. Conserva los comodines y prescinde de
+ * escapes, pipes, redirección y expansión.
  */
 final class CommandLine {
+    /** Impide construir el analizador de comandos. */
     private CommandLine() {}
 
     record Arguments(List<String> positional, Map<String, String> options, Set<String> flags) {}
 
+    /**
+     * Separa argumentos respetando el texto entre comillas.
+     *
+     * @param line línea de entrada
+     * @return textos en orden
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     static List<String> tokenize(String line) {
         var tokens = new ArrayList<String>();
         var current = new StringBuilder();
@@ -53,8 +65,15 @@ final class CommandLine {
     }
 
     /**
-     * Separates options that take a value and flags without one from positional arguments. Any
-     * other token starting with '-' is rejected, unless it follows "--", which ends the options.
+     * Clasifica argumentos y opciones admitidas hasta el delimitador. Distingue opciones con valor,
+     * flags y argumentos posicionales. Un guion inicial desconocido se rechaza antes del delimitador
+     * --.
+     *
+     * @param tokens tokens de la línea analizada
+     * @param valueOptions opciones que requieren valor
+     * @param flagOptions opciones sin valor
+     * @return opciones y argumentos posicionales
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
      */
     static Arguments arguments(List<String> tokens, Set<String> valueOptions, Set<String> flagOptions) {
         var positional = new ArrayList<String>();

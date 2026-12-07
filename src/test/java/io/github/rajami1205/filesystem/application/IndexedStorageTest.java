@@ -1,3 +1,7 @@
+/*
+ * Prueba asignación indexada, contabilidad y presupuestos de staging ante crecimiento, corrupción
+ * y fallos físicos.
+ */
 package io.github.rajami1205.filesystem.application;
 
 import io.github.rajami1205.filesystem.infrastructure.disk.*;
@@ -18,13 +22,33 @@ class IndexedStorageTest {
     @TempDir Path dir;
     private final DiskGeometry g = new DiskGeometry(1 << 20, 512);
 
+    /**
+     * Crea una imagen para la prueba de almacenamiento.
+     *
+     * @param name nombre exacto que se procesa
+     * @param geometry geometría validada del disco
+     * @return ruta del archivo
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private Path image(String name, DiskGeometry geometry) throws IOException {
         Path path = dir.resolve(name + ".fs");
         try (var disk = VirtualDisk.create(path, geometry, "D02")) { return path; }
     }
 
+    /**
+     * Crea el FCB usado en la prueba.
+     *
+     * @param s Session de la conexión
+     * @return FCB del recurso
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private Fcb file(IndexedStorage s) throws IOException { return s.create(Fcb.Type.FILE, 48, 1, 1, 0); }
 
+    /**
+     * Comprueba crecimiento no contiguo, fronteras de índice y reapertura.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void boundariesNoncontiguousGrowthAndReopen() throws Exception {
         Path path = image("boundaries", g);
         int first = g.firstAllocatable();
@@ -69,6 +93,11 @@ class IndexedStorageTest {
         }
     }
 
+    /**
+     * Verifica agotamiento de slots y conservación de registros vecinos.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void allSlotsAndNeighborRecords() throws Exception {
         Path path = image("slots", g);
         try (var s = IndexedStorage.open(path)) {
@@ -82,6 +111,11 @@ class IndexedStorageTest {
         }
     }
 
+    /**
+     * Comprueba limpieza de colas reutilizadas y contabilidad de links.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void reusedDataTailIsClearedAndLinkAccountingIsDerived() throws Exception {
         Path path = image("reuse", g);
         int first = g.firstAllocatable();
@@ -105,6 +139,11 @@ class IndexedStorageTest {
         }
     }
 
+    /**
+     * Comprueba el reemplazo en un disco lleno.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void fullDiskReplacement() throws Exception {
         Path path = image("full", g);
         try (var s = IndexedStorage.open(path)) {
@@ -122,6 +161,12 @@ class IndexedStorageTest {
         }
     }
 
+    /**
+     * Verifica restauración o FAULTED tras fallos de I/O.
+     *
+     * @param failure fallo que se debe conservar
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @ParameterizedTest
     @ValueSource(strings = {"write", "flush", "restore", "restoreFlush"})
     void realIoFailureRestoresOrFaults(String failure) throws Exception {
@@ -156,6 +201,11 @@ class IndexedStorageTest {
         assertArrayEquals(before, Files.readAllBytes(path));
     }
 
+    /**
+     * Verifica que reemplazar o truncar preserva creación y actualiza modificación.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void identicalReplaceAndTruncationUpdateOnlyModificationTime() throws Exception {
         Path path = image("time", g);
         try (var s = IndexedStorage.open(path, Clock.fixed(Instant.EPOCH, ZoneOffset.UTC), step -> {})) {
@@ -172,6 +222,11 @@ class IndexedStorageTest {
         }
     }
 
+    /**
+     * Comprueba aceptación en el límite exacto y rechazo sin escrituras al excederlo.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void exactTransactionBudgetAndOverBudgetBeforeWrites() throws Exception {
         Path path = image("budget", new DiskGeometry(32L << 20, 4096));
         int[] writes = {0};
@@ -180,7 +235,7 @@ class IndexedStorageTest {
         })) {
             file(s);
             writes[0] = 0;
-            // 4089 data + 5 indices + one bitmap page + one FCB page.
+            // 4089 bloques de datos, cinco índices, una página bitmap y una página FCB.
             byte[] original = new byte[4089 * 4096];
             Arrays.fill(original, (byte) 7);
             s.replace(1, original);
@@ -189,7 +244,7 @@ class IndexedStorageTest {
             var usage = s.inspect();
             writes[0] = 0;
             assertThrows(IllegalArgumentException.class, () -> s.replace(1, new byte[4090 * 4096]));
-            // Also exceeds disk capacity: allocation planning would instead report insufficient space.
+            // También excede la capacidad del disco. La planificación ordinaria señalaría espacio insuficiente.
             var oversized = assertThrows(IllegalArgumentException.class, () -> s.replace(1, new byte[32 << 20]));
             assertEquals("Transaction exceeds 32 MiB", oversized.getMessage());
             assertEquals(0, writes[0]);
@@ -199,6 +254,12 @@ class IndexedStorageTest {
         }
     }
 
+    /**
+     * Verifica rechazo de propiedad duplicada conservando la imagen.
+     *
+     * @param corruption alteración binaria de prueba
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @ParameterizedTest
     @ValueSource(strings = {"duplicate", "role", "cycle", "free", "orphan", "range", "size", "record"})
     void corruptedOwnershipRejectedWithoutWrites(String corruption) throws Exception {
@@ -220,7 +281,7 @@ class IndexedStorageTest {
             ByteBuffer b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
             switch (corruption) {
                 case "duplicate" -> {
-                    // Slot 2 was empty. Share slot 1's single-reference terminal index.
+                    // El slot 2 estaba vacío y ahora comparte el índice terminal de una referencia del slot 1.
                     b.putInt(256 + 20, first + 1);
                     b.putLong(256 + 24, 1L);
                 }

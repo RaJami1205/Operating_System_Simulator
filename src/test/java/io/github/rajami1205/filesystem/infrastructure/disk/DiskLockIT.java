@@ -1,3 +1,7 @@
+/*
+ * Verifica la exclusión física del Virtual Disk entre canales y procesos incluso ante renombres y
+ * alias del archivo.
+ */
 package io.github.rajami1205.filesystem.infrastructure.disk;
 
 import io.github.rajami1205.filesystem.model.disk.DiskGeometry;
@@ -14,6 +18,12 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.abort;
 
 class DiskLockIT {
+    /**
+     * Comprueba que una apertura rechazada conserva el FileLock original.
+     *
+     * @param dir directorio del escenario
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void rejectedOpenPreservesOriginalLockUntilClose(@TempDir Path dir) throws Exception {
         Path path = dir.resolve("locked.fs");
         try (VirtualDisk owner = VirtualDisk.create(path, new DiskGeometry(1L << 20, 512), "lock")) {
@@ -25,6 +35,12 @@ class DiskLockIT {
         assertEquals(0, independentOpen(path));
     }
 
+    /**
+     * Verifica la propiedad física tras renombrar y reemplazar rutas.
+     *
+     * @param dir directorio del escenario
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void renameAndReplacementKeepPhysicalOwnersSeparate(@TempDir Path dir) throws Exception {
         Path original = dir.resolve("a.fs");
         Path renamed = dir.resolve("renamed.fs");
@@ -40,7 +56,7 @@ class DiskLockIT {
                 if (!System.getProperty("os.name").startsWith("Windows")) throw ex;
                 abort("Host denied rename of an open image: " + ex);
             }
-            // The previously registered name no longer exists at this point.
+            // El nombre registrado anteriormente ya no existe.
             if (hasKey) {
                 try (VirtualDisk separate = VirtualDisk.open(unrelated)) {
                     assertEquals(large, separate.geometry());
@@ -67,6 +83,12 @@ class DiskLockIT {
         assertEquals(0, independentOpen(renamed));
     }
 
+    /**
+     * Comprueba que un hard link no libera el FileLock del propietario.
+     *
+     * @param dir directorio del escenario
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void hardLinkCannotReleaseOwnersLock(@TempDir Path dir) throws Exception {
         Path image = dir.resolve("image.fs");
         Path alias = dir.resolve("alias.fs");
@@ -82,6 +104,13 @@ class DiskLockIT {
         assertEquals(0, independentOpen(alias));
     }
 
+    /**
+     * Intenta abrir la imagen desde una JVM separada.
+     *
+     * @param path ruta de la imagen en el host
+     * @return código de salida del proceso de apertura
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     private static int independentOpen(Path path) throws Exception {
         String cp = Path.of("target/test-classes").toAbsolutePath() + File.pathSeparator
                 + Path.of("target/classes").toAbsolutePath();
@@ -99,6 +128,12 @@ class DiskLockIT {
     }
 
     public static class Reader {
+        /**
+         * Ejecuta el intento de apertura del proceso auxiliar.
+         *
+         * @param args argumentos de la llamada
+         * @throws IOException si falla la operación de entrada o salida
+         */
         public static void main(String[] args) throws IOException {
             try (VirtualDisk disk = VirtualDisk.open(Path.of(args[0]))) {
                 disk.readBlock(0);

@@ -1,3 +1,7 @@
+/*
+ * Contrasta los bloques MBR y Superblock predeterminados con bytes de referencia independientes
+ * del encoder.
+ */
 package io.github.rajami1205.filesystem.infrastructure.disk;
 
 import io.github.rajami1205.filesystem.model.disk.DiskGeometry;
@@ -7,11 +11,23 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class DiskHeaderCodecTest {
+    /**
+     * Convierte la secuencia hexadecimal en bytes de referencia.
+     *
+     * @param destination destino de la operación
+     * @param offset desplazamiento inicial en bytes
+     * @param literal texto literal utilizado en la prueba
+     */
     private static void hex(byte[] destination, int offset, String literal) {
         byte[] bytes = HexFormat.of().parseHex(literal.replace(" ", ""));
         System.arraycopy(bytes, 0, destination, offset, bytes.length);
     }
 
+    /**
+     * Contrasta MBR y Superblock predeterminados con golden bytes de v1.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void independentDefaultV1GoldenBlocks() throws Exception {
         byte[] mbr = new byte[512];
         String uuid = "00112233445566778899aabbccddeeff";

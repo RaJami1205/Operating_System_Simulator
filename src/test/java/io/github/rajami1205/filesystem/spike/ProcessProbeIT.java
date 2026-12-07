@@ -1,3 +1,7 @@
+/*
+ * Prueba que la JVM auxiliar sobrevive a la salida del cliente y valida su identidad antes del
+ * cierre.
+ */
 package io.github.rajami1205.filesystem.spike;
 
 import java.nio.file.Path;
@@ -7,6 +11,12 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ProcessProbeIT {
+    /**
+     * Comprueba que la JVM propietaria responde a un desafío nuevo después de salir el cliente.
+     *
+     * @param dir directorio del escenario
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void ownerRespondsAfterClientExit(@TempDir Path dir) throws Exception {
         Path state = dir.resolve("endpoint");
         Path log = dir.resolve("client.log");

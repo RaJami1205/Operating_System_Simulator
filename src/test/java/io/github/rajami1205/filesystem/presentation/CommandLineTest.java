@@ -1,3 +1,7 @@
+/*
+ * Verifica parsing, opciones y representación del shell. Incluye ancho visible, controles,
+ * permisos octales y entrada segura de contraseñas.
+ */
 package io.github.rajami1205.filesystem.presentation;
 
 import io.github.rajami1205.filesystem.model.disk.Fcb;
@@ -8,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CommandLineTest {
+    /** Verifica conservación de nombres y ajuste a columnas visibles. */
     @Test void widthModesKeepNamesAndUseDisplayColumns() {
         for(int width:new int[]{79,80,119,120}) {
             String row=Shell.listingRow(width,"dir","75","OWNER","GROUP","42","TIME","  日本/");
@@ -18,6 +23,11 @@ class CommandLineTest {
         }
     }
 
+    /**
+     * Comprueba el rechazo de la entrada insegura antes de leer la contraseña.
+     *
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     @Test void insecureInteractivePasswordIsRefusedBeforeReading() throws Exception {
         var output=new java.io.ByteArrayOutputStream();
         try(var terminal=new org.jline.terminal.impl.DumbTerminal(
@@ -29,6 +39,7 @@ class CommandLineTest {
         }
     }
 
+    /** Verifica la agrupación por comillas sin escapes. */
     @Test void quotesGroupTextWithoutEscapes() {
         assertEquals(List.of("cd", "mi carpeta", "it's"), CommandLine.tokenize("  cd 'mi carpeta'   \"it's\" "));
         assertEquals(List.of("a\"b", "c\\d"), CommandLine.tokenize("'a\"b' c\\d"));
@@ -39,11 +50,13 @@ class CommandLineTest {
         assertEquals(List.of(), CommandLine.tokenize("   "));
     }
 
+    /** Comprueba el rechazo de comillas sin cerrar. */
     @Test void unclosedQuotesAreRejected() {
         assertThrows(IllegalArgumentException.class, () -> CommandLine.tokenize("cd \"abc"));
         assertThrows(IllegalArgumentException.class, () -> CommandLine.tokenize("cd 'abc"));
     }
 
+    /** Verifica opciones conocidas y fin de opciones con doble guion. */
     @Test void onlyKnownOptionsAreAcceptedUntilDoubleDash() {
         var groupOption = Set.of("--group");
         var parsed = CommandLine.arguments(List.of("ana", "--group", "profes"), groupOption, Set.of());
@@ -60,6 +73,7 @@ class CommandLineTest {
                 () -> CommandLine.arguments(List.of("--group", "a", "--group", "b"), groupOption, Set.of()));
     }
 
+    /** Comprueba que los flags no admiten valor ni repetición. */
     @Test void flagsTakeNoValueAndCannotRepeat() {
         var recursive = Set.of("-R");
         var parsed = CommandLine.arguments(List.of("-R", "docs"), Set.of(), recursive);
@@ -71,6 +85,7 @@ class CommandLineTest {
         assertThrows(IllegalArgumentException.class, () -> CommandLine.arguments(List.of("-r", "x"), Set.of(), recursive));
     }
 
+    /** Verifica que chmod exige exactamente dos dígitos octales. */
     @Test void chmodModeIsExactlyTwoOctalDigits() {
         assertEquals(075, Shell.parseMode("75"));
         assertEquals(0, Shell.parseMode("00"));
@@ -79,6 +94,7 @@ class CommandLineTest {
             assertThrows(IllegalArgumentException.class, () -> Shell.parseMode(invalid));
     }
 
+    /** Comprueba neutralización de controles en la salida visible. */
     @Test void controlCharactersAreSanitizedForDisplay() {
         assertEquals("a?b?c", Shell.sanitize("a\u001Bb\u009Bc"));
     }

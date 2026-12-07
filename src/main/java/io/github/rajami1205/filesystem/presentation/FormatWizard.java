@@ -1,3 +1,7 @@
+/*
+ * Dirige el diálogo de format. Recoge geometría y credenciales, muestra el layout y solicita
+ * confirmación antes del bootstrap.
+ */
 package io.github.rajami1205.filesystem.presentation;
 
 import io.github.rajami1205.filesystem.application.RuntimeClient;
@@ -9,7 +13,7 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.Arrays;
 
-/** Interactive format: asks every value, previews the layout and creates nothing unless confirmed. */
+/** Asistente de formato. Presenta el layout y sólo crea la imagen después de la confirmación. */
 final class FormatWizard {
     private static final long MEBIBYTE = 1L << 20;
     private static final int DEFAULT_CAPACITY_MIB = 10;
@@ -18,11 +22,22 @@ final class FormatWizard {
 
     private final Shell shell;
 
+    /**
+     * Vincula el asistente con la interfaz de terminal.
+     *
+     * @param shell intérprete que conduce el diálogo
+     */
     FormatWizard(Shell shell) {
         this.shell = shell;
     }
 
-    /** Returns a client logged in as root, or null when cancelled or rejected. */
+    /**
+     * Recoge los parámetros de formato y pide confirmación. Devuelve el cliente autenticado como root
+     * o null ante cancelación o rechazo.
+     *
+     * @return cliente conectado al Runtime
+     * @throws IOException si falla la operación de entrada o salida
+     */
     RuntimeClient run() throws IOException {
         Path diskPath = askDiskPath();
         if (diskPath == null) {
@@ -57,6 +72,11 @@ final class FormatWizard {
         }
     }
 
+    /**
+     * Solicita la ruta de la imagen.
+     *
+     * @return ruta del archivo
+     */
     private Path askDiskPath() {
         String typed = shell.ask("Archivo del disco: ").strip();
         if (typed.isEmpty()) {
@@ -77,6 +97,11 @@ final class FormatWizard {
         return diskPath;
     }
 
+    /**
+     * Solicita el nombre del volumen.
+     *
+     * @return el nombre del volumen
+     */
     private String askVolume() {
         String volume = shell.ask("Nombre del volumen: ");
         int bytes = volume.getBytes(StandardCharsets.UTF_8).length;
@@ -87,6 +112,11 @@ final class FormatWizard {
         return volume;
     }
 
+    /**
+     * Recoge y valida la geometría.
+     *
+     * @return geometría del volumen
+     */
     private DiskGeometry askGeometry() {
         try {
             int capacityMib = askNumber("Capacidad en MiB (1-1024) [" + DEFAULT_CAPACITY_MIB + "]: ", DEFAULT_CAPACITY_MIB);
@@ -99,6 +129,13 @@ final class FormatWizard {
         }
     }
 
+    /**
+     * Lee un valor numérico con su valor predeterminado.
+     *
+     * @param question pregunta que se presenta
+     * @param defaultValue valor predeterminado
+     * @return un valor numérico con su valor predeterminado
+     */
     private int askNumber(String question, int defaultValue) {
         String typed = shell.ask(question).strip();
         if (typed.isEmpty()) {
@@ -107,6 +144,11 @@ final class FormatWizard {
         return Integer.parseInt(typed);
     }
 
+    /**
+     * Presenta las regiones calculadas antes del formato.
+     *
+     * @param geometry geometría validada del disco
+     */
     private void printLayout(DiskGeometry geometry) {
         shell.print("");
         shell.print("Vista previa del layout (" + geometry.diskBytes() + " B, bloque " + geometry.blockSize()
@@ -121,12 +163,30 @@ final class FormatWizard {
         shell.print("  Capacidad de FCBs: " + geometry.fcbCapacity());
     }
 
+    /**
+     * Muestra los límites de una región del disco.
+     *
+     * @param name nombre exacto que se procesa
+     * @param firstBlock primer bloque de la región
+     * @param endBlock límite final de la región
+     */
     private void printRegion(String name, int firstBlock, int endBlock) {
         int lastBlock = endBlock - 1;
         int count = endBlock - firstBlock;
         shell.print(String.format("  %-11s bloques %d-%d (%d)", name, firstBlock, lastBlock, count));
     }
 
+    /**
+     * Solicita el formato y abre la Session inicial.
+     *
+     * @param diskPath ruta de la imagen
+     * @param geometry geometría validada del disco
+     * @param volume nombre del volumen
+     * @param password contraseña recibida
+     * @param confirmation confirmación de la nueva contraseña
+     * @return cliente conectado al Runtime
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private RuntimeClient formatAndLogin(Path diskPath, DiskGeometry geometry, String volume,
                                          char[] password, char[] confirmation) throws IOException {
         RuntimeClient client;
@@ -140,7 +200,7 @@ final class FormatWizard {
             return null;
         }
         try {
-            // D03: the session that formatted the disk enters as root with the credentials just entered.
+            // La primera Session utiliza las credenciales de root introducidas al formatear.
             client.login("root", password);
             return client;
         } catch (IOException | RuntimeException failure) {
@@ -149,6 +209,13 @@ final class FormatWizard {
         }
     }
 
+    /**
+     * Traduce el fallo de arranque para el usuario.
+     *
+     * @param result resultado observado
+     * @param diskPath ruta de la imagen
+     * @return el fallo de arranque para el usuario
+     */
     private static String startupMessage(int result, Path diskPath) {
         return switch (result) {
             case 1 -> "el archivo ya existe; no se modificó";

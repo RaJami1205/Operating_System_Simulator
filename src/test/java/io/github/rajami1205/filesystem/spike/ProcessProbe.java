@@ -1,3 +1,7 @@
+/*
+ * Fixture de JVM independiente para ProcessProbeIT. Intercambia desafíos y acepta el cierre sólo
+ * para la identidad esperada.
+ */
 package io.github.rajami1205.filesystem.spike;
 
 import java.io.DataInputStream;
@@ -12,10 +16,16 @@ import java.nio.file.StandardCopyOption;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
-/** Child JVM fixture for the client-exit integration test. */
+/** Fixture de JVM hija para verificar la supervivencia al cierre del cliente. */
 public final class ProcessProbe {
     private static final InetAddress LOCAL = InetAddress.getLoopbackAddress();
 
+    /**
+     * Ejecuta el cliente o el servidor auxiliar según los argumentos.
+     *
+     * @param args argumentos de la llamada
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     public static void main(String[] args) throws Exception {
         Path state = Path.of(args[1]).toAbsolutePath();
         switch (args[0]) {
@@ -47,6 +57,14 @@ public final class ProcessProbe {
         }
     }
 
+    /**
+     * Intercambia la solicitud con la instancia de prueba.
+     *
+     * @param state archivo que publica el puerto de la JVM auxiliar
+     * @param operation operación que se ejecuta
+     * @return respuesta de la JVM auxiliar
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     static String request(Path state, String operation) throws Exception {
         int port = Integer.parseInt(Files.readString(state));
         try (Socket socket = new Socket()) {
@@ -62,6 +80,12 @@ public final class ProcessProbe {
         }
     }
 
+    /**
+     * Responde a desafíos y exige identidad coincidente para detenerse.
+     *
+     * @param state archivo que publica el puerto de la JVM auxiliar
+     * @throws Exception si falla la preparación o ejecución del escenario
+     */
     private static void serve(Path state) throws Exception {
         String identity = ProcessHandle.current().pid() + "/" + UUID.randomUUID();
         long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);

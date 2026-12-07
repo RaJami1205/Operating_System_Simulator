@@ -1,3 +1,7 @@
+/*
+ * Decodifica incrementalmente los bytes recibidos por los lectores de texto. Conserva secuencias
+ * UTF-8 incompletas entre rangos.
+ */
 package io.github.rajami1205.filesystem.presentation;
 
 import java.nio.ByteBuffer;
@@ -7,8 +11,8 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Decodes file content chunk by chunk. A character split between two chunks is kept until the next one,
- * and invalid bytes are shown as U+FFFD; the stored bytes never change.
+ * Decodificador incremental del contenido. Conserva bytes incompletos entre tramos y representa
+ * entradas inválidas con U+FFFD sin modificar el archivo.
  */
 final class Utf8Stream {
     private final CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
@@ -16,10 +20,17 @@ final class Utf8Stream {
             .onUnmappableCharacter(CodingErrorAction.REPLACE);
     private ByteBuffer pending = ByteBuffer.allocate(0);
 
+    /**
+     * Decodifica el tramo UTF-8 conservando los bytes incompletos entre lecturas.
+     *
+     * @param chunk tramo de bytes recibido
+     * @param last último identificador de frame
+     * @return el tramo UTF-8 conservando los bytes incompletos entre lecturas
+     */
     String decode(byte[] chunk, boolean last) {
         ByteBuffer input = ByteBuffer.allocate(pending.remaining() + chunk.length);
         input.put(pending).put(chunk).flip();
-        // UTF-8 never yields more chars than bytes; the extra slot holds a final replacement.
+        // UTF-8 produce como máximo un carácter por byte. El espacio adicional admite el último reemplazo.
         CharBuffer output = CharBuffer.allocate(input.remaining() + 1);
         decoder.decode(input, output, last);
         if (last) {

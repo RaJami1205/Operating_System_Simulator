@@ -1,3 +1,7 @@
+/*
+ * Expone las operaciones autenticadas del File System. Combina DAC, resolución de rutas y
+ * transacciones de IndexedStorage con el Actor de cada llamada.
+ */
 package io.github.rajami1205.filesystem.application;
 
 import io.github.rajami1205.filesystem.infrastructure.security.Passwords;
@@ -16,24 +20,67 @@ import java.util.regex.Pattern;
 import io.github.rajami1205.filesystem.infrastructure.disk.VirtualDisk;
 import static io.github.rajami1205.filesystem.application.DirectoryHierarchy.Mode.*;
 
-/** Operational client boundary. The exclusively owned storage and its actor-free primitives stay private. */
+/**
+ * Frontera del cliente operativo. Conserva en privado el almacenamiento exclusivo y las
+ * primitivas que prescinden del Actor.
+ */
 public final class OperationalFileSystem implements AutoCloseable {
     private final IndexedStorage storage;
 
+    /**
+     * Vincula la autoridad de almacenamiento con el catálogo operativo.
+     *
+     * @param storage autoridad exclusiva de almacenamiento
+     */
     private OperationalFileSystem(IndexedStorage storage) { this.storage = storage; }
 
     public static final class Actor {
         private final OperationalFileSystem authority;
         private final int uid;
+        /**
+         * Construye la identidad utilizada por las operaciones autorizadas.
+         *
+         * @param authority autoridad que emite el Actor
+         * @param uid identificador del usuario
+         */
         private Actor(OperationalFileSystem authority, int uid) { this.authority = authority; this.uid = uid; }
+        /**
+         * Obtiene el UID asociado al Actor.
+         *
+         * @return el UID asociado al Actor
+         */
         public int uid() { return uid; }
     }
 
+    /**
+     * Formatea exclusivamente una imagen nueva e inicializa el árbol y las identidades.
+     *
+     * @param path ruta de la imagen en el host
+     * @param geometry geometría validada del disco
+     * @param volume nombre del volumen
+     * @param password contraseña recibida
+     * @param confirmation confirmación de la nueva contraseña
+     * @return File System abierto
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public static OperationalFileSystem format(Path path, DiskGeometry geometry, String volume,
                                               char[] password, char[] confirmation) throws IOException {
         return format(path, geometry, volume, password, confirmation, step -> {});
     }
 
+    /**
+     * Ejecuta las fases de formato con la coordinación suministrada.
+     *
+     * @param path ruta de la imagen en el host
+     * @param geometry geometría validada del disco
+     * @param volume nombre del volumen
+     * @param password contraseña recibida
+     * @param confirmation confirmación de la nueva contraseña
+     * @param completion observador de los pasos físicos
+     * @return File System abierto
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalStateException si el estado actual impide completar la operación
+     */
     static OperationalFileSystem format(Path path, DiskGeometry geometry, String volume, char[] password,
                                         char[] confirmation, IndexedStorage.Completion completion) throws IOException {
         Objects.requireNonNull(path);
@@ -60,7 +107,7 @@ public final class OperationalFileSystem implements AutoCloseable {
                         try {
                             tx.commit();
                         } catch (IOException | RuntimeException failure) {
-                            // Under this exclusion the owner is still open; only failed rollback can fault it.
+                            // Con la exclusión adquirida, el propietario sigue abierto y sólo un Rollback fallido puede dejarlo FAULTED.
                             try {
                                 storage.ready();
                             } catch (IllegalStateException faulted) {
@@ -86,10 +133,26 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
+    /**
+     * Monta la imagen y verifica sus estructuras operativas.
+     *
+     * @param path ruta de la imagen en el host
+     * @return File System abierto
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public static OperationalFileSystem mount(Path path) throws IOException {
         return mount(path, step -> {});
     }
 
+    /**
+     * Monta la imagen con la coordinación indicada.
+     *
+     * @param path ruta de la imagen en el host
+     * @param completion observador de los pasos físicos
+     * @return File System abierto
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     static OperationalFileSystem mount(Path path, IndexedStorage.Completion completion) throws IOException {
         var storage = IndexedStorage.open(path, Clock.systemUTC(), completion);
         try {
@@ -102,54 +165,141 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
+    /**
+     * Comprueba el catálogo de identidades frente a la jerarquía.
+     *
+     * @param storage autoridad exclusiva de almacenamiento
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private static void validateIdentities(IndexedStorage storage) throws IOException {
         try (var tx = storage.begin()) { tx.identities().validate(tx.hierarchy()); }
     }
 
+    /**
+     * Cierra el recurso conservando la excepción principal.
+     *
+     * @param storage autoridad exclusiva de almacenamiento
+     * @param failure fallo que se debe conservar
+     */
     private static void closeOnFailure(IndexedStorage storage, Throwable failure) {
         try { storage.close(); } catch (IOException e) { failure.addSuppressed(e); }
     }
 
+    /**
+     * Construye el rechazo de autorización.
+     *
+     * @return excepción de acceso denegado
+     */
     private static SecurityException denied() { return new SecurityException("Access denied"); }
 
+    /**
+     * Obtiene el Actor vigente para la operación.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param catalog catálogo de identidades vigente
+     * @return registro del usuario
+     */
     private User actor(Actor actor, IdentityCatalog catalog) {
         if (actor == null || actor.authority != this || catalog.users[actor.uid] == null) throw denied();
         return catalog.users[actor.uid];
     }
 
+    /**
+     * Exige privilegios de root.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param catalog catálogo de identidades vigente
+     */
     private void root(Actor actor, IdentityCatalog catalog) {
         if (actor(actor, catalog).uid() != 0) throw denied();
     }
 
     private record Snapshot(User user, Credential credential) implements AutoCloseable {
+        /** Descarta los datos temporales de autenticación. */
         @Override public void close() { credential.close(); }
     }
 
+    /**
+     * Captura las credenciales necesarias para verificar fuera de la sección crítica.
+     *
+     * @param u identidad que se codifica o consulta
+     * @param tx transacción que acumula los cambios
+     * @return estado capturado para la operación
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private Snapshot snapshot(User u, IndexedStorage.Transaction tx) throws IOException {
-        // Verify a fixed-size dummy credential for unknown names through the same KDF.
+        // Para nombres desconocidos se verifica con la misma KDF una credencial ficticia de tamaño fijo.
         Credential credential = u == null ? new Credential(new byte[16], new byte[32]) : tx.credential(u.uid());
         return new Snapshot(u, credential);
     }
 
+    /**
+     * Comprueba la vigencia de la identidad capturada.
+     *
+     * @param snapshot copia del estado observado
+     * @param ids catálogo de usuarios y grupos
+     * @param tx transacción que acumula los cambios
+     * @return true si la identidad y las credenciales siguen vigentes
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private boolean current(Snapshot snapshot, IdentityCatalog ids, IndexedStorage.Transaction tx) throws IOException {
         User u = snapshot.user();
         if (u == null || !u.equals(ids.users[u.uid()])) return false;
         try (Credential now = tx.credential(u.uid())) { return now.same(snapshot.credential()); }
     }
 
+    /**
+     * Autentica al usuario con la credencial vigente y devuelve su Actor.
+     *
+     * @param username nombre de cuenta
+     * @param password contraseña recibida
+     * @return identidad autenticada
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public Actor authenticate(String username, char[] password) throws IOException {
         return authenticate(username, password, null, (actor, home) -> actor);
     }
 
     @FunctionalInterface
-    interface Publication<T> { T publish(Actor actor, int home) throws IOException; }
+    interface Publication<T> {
+        /**
+         * Publica la identidad tras confirmar que sigue vigente.
+         *
+         * @param actor identidad autenticada del solicitante
+         * @param home directorio HOME asociado
+         * @return resultado producido por la operación
+         * @throws IOException si falla la operación de entrada o salida
+         */
+        T publish(Actor actor, int home) throws IOException; }
 
+    /**
+     * Obtiene la identidad del propietario del volumen.
+     *
+     * @return identidad del propietario del volumen
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public VirtualDisk.Owner owner() throws IOException {
         synchronized (storage) { storage.ready(); return storage.owner(); }
     }
 
+    /**
+     * Consulta el estado FAULTED de la autoridad.
+     *
+     * @return true si el almacenamiento se encuentra FAULTED
+     */
     public boolean faulted() { return storage.faulted(); }
 
+    /**
+     * Autentica al usuario y obtiene el Actor correspondiente.
+     *
+     * @param <T> tipo del resultado de la operación
+     * @param username nombre de cuenta
+     * @param password contraseña recibida
+     * @param coordination lock de coordinación con el Runtime
+     * @param publication acción que publica la autenticación validada
+     * @return resultado producido por la operación
+     * @throws IOException si falla la operación de entrada o salida
+     */
     <T> T authenticate(String username, char[] password, Lock coordination, Publication<T> publication)
             throws IOException {
         Snapshot captured;
@@ -174,6 +324,15 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
+    /**
+     * Crea un grupo tras comprobar privilegios y capacidad.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param name nombre exacto que se procesa
+     * @return registro del grupo
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     public Group createGroup(Actor actor, String name) throws IOException {
         synchronized (storage) {
             try (var tx = storage.begin()) {
@@ -189,12 +348,37 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
+    /**
+     * Crea el usuario y su HOME de forma atómica.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param username nombre de cuenta
+     * @param fullName nombre completo del usuario
+     * @param primaryGroup grupo primario solicitado
+     * @param password contraseña recibida
+     * @param confirmation confirmación de la nueva contraseña
+     * @return registro del usuario
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public User createUser(Actor actor, String username, String fullName, String primaryGroup,
                            char[] password, char[] confirmation) throws IOException {
         return createUser(actor, username, fullName, primaryGroup, password, confirmation, null);
     }
 
-    /** The coordination lock, when given, is held only around storage phases, never during the KDF. */
+    /**
+     * Coordina la preparación de credenciales y la publicación del usuario. El lock opcional sólo
+     * protege las fases de almacenamiento y se libera durante la KDF.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param username nombre de cuenta
+     * @param fullName nombre completo del usuario
+     * @param primaryGroup grupo primario solicitado
+     * @param password contraseña recibida
+     * @param confirmation confirmación de la nueva contraseña
+     * @param coordination lock de coordinación con el Runtime
+     * @return registro del usuario
+     * @throws IOException si falla la operación de entrada o salida
+     */
     User createUser(Actor actor, String username, String fullName, String primaryGroup,
                     char[] password, char[] confirmation, Lock coordination) throws IOException {
         lock(coordination);
@@ -239,14 +423,35 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
+    /**
+     * Adquiere la exclusión de la operación.
+     *
+     * @param coordination lock de coordinación con el Runtime
+     */
     private static void lock(Lock coordination) {
         if (coordination != null) coordination.lock();
     }
 
+    /**
+     * Libera la exclusión de la operación.
+     *
+     * @param coordination lock de coordinación con el Runtime
+     */
     private static void unlock(Lock coordination) {
         if (coordination != null) coordination.unlock();
     }
 
+    /**
+     * Comprueba nombre, grupo y capacidad antes de crear la cuenta.
+     *
+     * @param ids catálogo de usuarios y grupos
+     * @param tree vista de la jerarquía de directorios
+     * @param username nombre de cuenta
+     * @param primaryGroup grupo primario solicitado
+     * @return registro del grupo
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     * @throws CapacityExceeded si la capacidad disponible resulta insuficiente
+     */
     private static Group checkNewAccount(IdentityCatalog ids, DirectoryHierarchy tree, String username, String primaryGroup) {
         Group group = ids.group(primaryGroup == null ? "users" : primaryGroup);
         if (group == null || group.gid() == 0 || ids.user(username) != null)
@@ -259,12 +464,33 @@ public final class OperationalFileSystem implements AutoCloseable {
         throw new CapacityExceeded("FCB table full");
     }
 
+    /**
+     * Actualiza las credenciales aplicando las reglas de cambio propio o administrativo.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param username nombre de cuenta
+     * @param oldPassword contraseña actual
+     * @param password contraseña recibida
+     * @param confirmation confirmación de la nueva contraseña
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void changePassword(Actor actor, String username, char[] oldPassword,
                                char[] password, char[] confirmation) throws IOException {
         changePassword(actor, username, oldPassword, password, confirmation, null);
     }
 
-    /** The coordination lock, when given, is held only around storage phases, never during the KDF. */
+    /**
+     * Coordina la derivación y revalidación antes de actualizar la contraseña. El lock opcional sólo
+     * protege las fases de almacenamiento y se libera durante la KDF.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param username nombre de cuenta
+     * @param oldPassword contraseña actual
+     * @param password contraseña recibida
+     * @param confirmation confirmación de la nueva contraseña
+     * @param coordination lock de coordinación con el Runtime
+     * @throws IOException si falla la operación de entrada o salida
+     */
     void changePassword(Actor actor, String username, char[] oldPassword,
                         char[] password, char[] confirmation, Lock coordination) throws IOException {
         Snapshot target;
@@ -309,10 +535,18 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
-    /** Non-secret description of the authenticated caller and its current directory. */
+    /** Perfil público del Actor autenticado y de su directorio actual. */
     public record Profile(String username, String fullName, int uid, String group,
                           String volume, String cwdPath) {}
 
+    /**
+     * Obtiene los datos de perfil permitidos.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @return perfil del usuario y su contexto
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public Profile profile(Actor actor, int cwd) throws IOException {
         synchronized (storage) {
             User user;
@@ -328,10 +562,26 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
+    /**
+     * Valida la pertenencia y vigencia del Actor.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @return registro del usuario
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private User activeActor(Actor actor) throws IOException {
         try (var tx = storage.begin()) { return actor(actor, tx.identities()); }
     }
 
+    /**
+     * Lista las entradas accesibles del directorio.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param path ruta virtual del recurso
+     * @return entradas del directorio
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public List<DirectoryEntry> list(Actor actor, int cwd, String path) throws IOException {
         synchronized (storage) {
             User u = activeActor(actor);
@@ -342,38 +592,86 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
+    /**
+     * Resuelve un directorio accesible.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param path ruta virtual del recurso
+     * @return identificador del directorio autorizado
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public int directory(Actor actor, int cwd, String path) throws IOException {
         synchronized (storage) {
             User user = activeActor(actor);
             Fcb target = storage.hierarchy().resolveAuthorized(cwd, path, FOLLOW_FINAL_LINK, user).resource();
-            // A file (or a link to one) is the wrong type, whatever its permission bits say.
+            // Un archivo o link a archivo tiene tipo incompatible independientemente de sus permisos.
             if (target.type() != Fcb.Type.DIRECTORY) throw new DirectoryHierarchy.InvalidType();
             user.require(target, 1);
             return target.id();
         }
     }
 
+    /**
+     * Exige que el destino sea un archivo regular.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param path ruta virtual del recurso
+     * @param write indica si se requiere escritura
+     * @return identificador del archivo regular autorizado
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public int regularFile(Actor actor, int cwd, String path, boolean write) throws IOException {
-        // A WRITE handle is the editor's: it loads the content too, so it needs r+w.
+        // El editor también lee el contenido inicial. Su WRITE handle requiere r+w.
         synchronized (storage) { return file(actor, cwd, path, write ? 6 : 4).id(); }
     }
 
+    /**
+     * Resuelve el recurso aplicando los permisos solicitados.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param path ruta virtual del recurso
+     * @param mask bits de permiso exigidos
+     * @return FCB del recurso
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private Fcb file(Actor actor, int cwd, String path, int mask) throws IOException {
         User u = activeActor(actor);
         Fcb fcb = storage.hierarchy().resolveAuthorized(cwd, path, FOLLOW_FINAL_LINK, u).resource();
-        // A directory is the wrong type, whatever its permission bits say.
+        // El tipo DIRECTORY es incompatible independientemente de sus permisos.
         if (fcb.type() != Fcb.Type.FILE) throw new DirectoryHierarchy.InvalidType();
         u.require(fcb, mask);
         return fcb;
     }
 
+    /**
+     * Lee contenido tras verificar acceso.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param path ruta virtual del recurso
+     * @param offset desplazamiento inicial en bytes
+     * @param length longitud solicitada
+     * @return bytes del tramo solicitado
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public byte[] read(Actor actor, int cwd, String path, long offset, int length) throws IOException {
         synchronized (storage) { return storage.read(file(actor, cwd, path, 4).id(), offset, length); }
     }
 
     /**
-     * Reads up to maximum bytes of an open file. The handle binds the FCB, so its current path is
-     * reconstructed and authorized again on every read: a revoked permission exposes no more bytes.
+     * Lee el rango del archivo asociado al handle con los permisos actuales. El handle se vincula al
+     * FCB. Cada lectura reconstruye y autoriza su ruta vigente antes de entregar más bytes.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param fcbId identificador del FCB
+     * @param offset desplazamiento inicial en bytes
+     * @param maximum cantidad máxima de bytes
+     * @return bytes del rango del archivo asociado al handle con los permisos actuales
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
      */
     public byte[] readOpened(Actor actor, int fcbId, long offset, int maximum) throws IOException {
         synchronized (storage) {
@@ -385,8 +683,14 @@ public final class OperationalFileSystem implements AutoCloseable {
     }
 
     /**
-     * Saves the editor buffer into the FCB its handle bound, never into whatever the original path
-     * names now. Same revalidation as readOpened, with w; one atomic replacement with rollback.
+     * Guarda el contenido del archivo abierto tras revalidar permisos. Guarda en el FCB vinculado
+     * aunque cambie la ruta original. Revalida Write y reemplaza el contenido en una transacción con
+     * Rollback.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param fcbId identificador del FCB
+     * @param content contenido del recurso en bytes
+     * @throws IOException si falla la operación de entrada o salida
      */
     public void writeOpened(Actor actor, int fcbId, byte[] content) throws IOException {
         synchronized (storage) {
@@ -395,7 +699,16 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
-    /** The open FCB reached again from root through its current path, authorized for mask. */
+    /**
+     * Valida el archivo asociado al handle y su modo de acceso. Resuelve desde root la ruta vigente
+     * del FCB abierto y comprueba la máscara solicitada.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param fcbId identificador del FCB
+     * @param mask bits de permiso exigidos
+     * @return FCB del recurso
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private Fcb openedFile(Actor actor, int fcbId, int mask) throws IOException {
         User user = activeActor(actor);
         var tree = storage.hierarchy();
@@ -405,9 +718,16 @@ public final class OperationalFileSystem implements AutoCloseable {
         return fcb;
     }
 
-    // ---- FS-F12 read-only views ----------------------------------------------------------
+    // FS-F12 — Consultas de sólo lectura.
 
-    /** infoFS: name, size, used and available space, for any authenticated caller. */
+    /**
+     * Construye el informe global del File System. Cualquier Actor autenticado puede consultar
+     * nombre, capacidad, espacio usado y disponible.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @return informe con sus campos ordenados
+     * @throws IOException si falla la operación de entrada o salida
+     */
     Report info(Actor actor) throws IOException {
         synchronized (storage) {
             Caller caller = caller(actor);
@@ -416,7 +736,18 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
-    /** viewFCB: the FCB of one resource the caller may read. */
+    /**
+     * Exige root y obtiene la página de inspección. Expone el FCB de un recurso que el Actor puede
+     * consultar.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param args argumentos de la llamada
+     * @param page página solicitada
+     * @param handles handles visibles en la Open File Table
+     * @return informe con sus campos ordenados
+     * @throws IOException si falla la operación de entrada o salida
+     */
     Report inspect(Actor actor,int cwd,List<String> args,int page,List<FileSystemViews.OpenHandle> handles) throws IOException {
         synchronized(storage) {
             Caller caller=caller(actor);
@@ -426,6 +757,17 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
+    /**
+     * Obtiene los metadatos del recurso autorizado.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param path ruta virtual del recurso
+     * @param handles handles visibles en la Open File Table
+     * @param page página solicitada
+     * @return informe con sus campos ordenados
+     * @throws IOException si falla la operación de entrada o salida
+     */
     Report viewFcb(Actor actor, int cwd, String path, List<FileSystemViews.OpenHandle> handles,int page) throws IOException {
         synchronized (storage) {
             Caller caller = caller(actor);
@@ -434,11 +776,31 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
+    /**
+     * Reemplaza el contenido del destino autorizado.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param path ruta virtual del recurso
+     * @param content contenido del recurso en bytes
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public void write(Actor actor, int cwd, String path, byte[] content) throws IOException {
         synchronized (storage) { storage.replace(file(actor, cwd, path, 2).id(), content); }
     }
 
-    /** Structural empty-child primitive for protected clients. */
+    /**
+     * Crea el recurso bajo el directorio autorizado. Primitiva de creación de un hijo vacío para
+     * clientes autorizados.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param path ruta virtual del recurso
+     * @param type tipo que selecciona la operación
+     * @return FCB del recurso
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     public Fcb create(Actor actor, int cwd, String path, Fcb.Type type) throws IOException {
         synchronized (storage) {
             User u = activeActor(actor);
@@ -455,36 +817,49 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
-    // ---- FS-F08 resource operations -----------------------------------------------------
+    // FS-F08 — Operaciones sobre recursos.
 
-    /** Rejected because the resource is a permanent system directory or a registered HOME. */
+    /** El recurso es un directorio de sistema permanente o un HOME registrado. */
     public static final class ProtectedResource extends IllegalArgumentException {
+        /** Indica que la operación afectaría un recurso protegido. */
         ProtectedResource() { super("Protected resource"); }
     }
 
-    /** Rejected because a session holds an open handle on the resource. */
+    /** Una Session mantiene un handle abierto sobre el recurso. */
     public static final class ResourceOpen extends IllegalArgumentException {
+        /** Indica que un handle abierto impide la operación. */
         ResourceOpen() { super("Resource is open"); }
     }
 
-    /** Rejected because the resource is the current directory of a session. */
+    /** Una Session utiliza el directorio como CWD. */
     public static final class DirectoryInUse extends IllegalArgumentException {
+        /** Indica que una Session utiliza el directorio como CWD. */
         DirectoryInUse() { super("Directory is a current working directory"); }
     }
 
-    /** Volatile Runtime state that deletion must respect: FCBs with open handles and session CWDs. */
+    /** Estado volátil que protege los FCB abiertos y los CWD durante la eliminación. */
     public record InUse(Set<Integer> openFiles, Set<Integer> workingDirectories) {
         public static final InUse NONE = new InUse(Set.of(), Set.of());
     }
 
-    /** One listed resource. depth 0 is a direct child of the listed directory; target is empty unless a link. */
+    /**
+     * Una fila identifica un recurso. La profundidad cero corresponde al hijo directo y sólo los
+     * links tienen destino.
+     */
     public record Listed(int depth, String name, Fcb fcb, String owner, String group, boolean denied, String target) {}
 
-    /** Absolute paths of exact-name matches, plus how many subtrees were skipped for lack of access. */
+    /** Rutas absolutas con coincidencia exacta y número de subárboles omitidos por permisos. */
     public record Search(List<String> paths, int skipped) {}
 
     private record Caller(User user, IdentityCatalog identities) {}
 
+    /**
+     * Valida al Actor de la llamada.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @return contexto del Actor
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private Caller caller(Actor actor) throws IOException {
         try (var tx = storage.begin()) {
             var ids = tx.identities();
@@ -492,6 +867,14 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
+    /**
+     * Evalúa los permisos del Actor sobre el FCB.
+     *
+     * @param user usuario cuyos permisos se evalúan
+     * @param resource recurso sujeto a comprobación
+     * @param mask bits de permiso exigidos
+     * @return true si el Actor dispone de los permisos solicitados
+     */
     private static boolean permits(User user, Fcb resource, int mask) {
         try {
             user.require(resource, mask);
@@ -501,7 +884,16 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
-    /** Creates every directory or none. Later paths may use directories created earlier in the same call. */
+    /**
+     * Crea los directorios solicitados dentro de una transacción. La creación es atómica. Una ruta
+     * posterior puede usar un directorio creado en la misma llamada.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param paths rutas de la solicitud
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     public void makeDirectories(Actor actor, int cwd, List<String> paths) throws IOException {
         if (paths.isEmpty()) throw new IllegalArgumentException("No paths");
         synchronized (storage) {
@@ -521,9 +913,16 @@ public final class OperationalFileSystem implements AutoCloseable {
     }
 
     /**
-     * Lists a directory (r+x) in order directories, files, links, then name. Recursive listing is
-     * a preorder walk that descends only into directories with r+x and marks the others as denied.
-     * A non-directory path lists only itself, named as given; a final link is listed, not followed.
+     * Recoge las filas del listado autorizado. Ordena por directorios, archivos, links y nombre. En
+     * modo recursivo usa preorden y marca los subárboles sin r+x. Un archivo o link final se lista
+     * por su nombre sin seguirlo.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param path ruta virtual del recurso
+     * @param recursive indica si se incluyen descendientes
+     * @return filas visibles del listado
+     * @throws IOException si falla la operación de entrada o salida
      */
     public List<Listed> listing(Actor actor, int cwd, String path, boolean recursive) throws IOException {
         var result = new ArrayList<Listed>();
@@ -531,8 +930,23 @@ public final class OperationalFileSystem implements AutoCloseable {
         return result;
     }
 
+    /**
+     * Obtiene la revisión de almacenamiento usada para validar el cursor.
+     *
+     * @return la revisión usada para validar el cursor
+     */
     long revision() { return storage.revision(); }
 
+    /**
+     * Visita las filas en orden y omite subárboles inaccesibles.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param path ruta virtual del recurso
+     * @param recursive indica si se incluyen descendientes
+     * @param visit consumidor de las filas visitadas
+     * @throws IOException si falla la operación de entrada o salida
+     */
     void visitListing(Actor actor, int cwd, String path, boolean recursive,
                       java.util.function.Predicate<Listed> visit) throws IOException {
         synchronized (storage) {
@@ -558,6 +972,17 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
+    /**
+     * Construye la fila visible del recurso.
+     *
+     * @param caller contexto de identidad del solicitante
+     * @param tree vista de la jerarquía de directorios
+     * @param depth profundidad relativa del recorrido
+     * @param name nombre exacto que se procesa
+     * @param fcb registro del recurso
+     * @param denied indica si se denegó el acceso al subárbol
+     * @return fila del listado
+     */
     private static Listed listed(Caller caller, DirectoryHierarchy tree, int depth, String name, Fcb fcb,
                                  boolean denied) {
         String owner = caller.identities().users[fcb.owner()].name();
@@ -566,6 +991,12 @@ public final class OperationalFileSystem implements AutoCloseable {
         return new Listed(depth, name, fcb, owner, group, denied, target);
     }
 
+    /**
+     * Asigna el orden de presentación al tipo.
+     *
+     * @param fcb registro del recurso
+     * @return posición del tipo en el orden de presentación
+     */
     private static int typeOrder(Fcb fcb) {
         return switch (fcb.type()) {
             case DIRECTORY -> 0;
@@ -574,6 +1005,15 @@ public final class OperationalFileSystem implements AutoCloseable {
         };
     }
 
+    /**
+     * Apila los hijos para recorrerlos en el orden del listado.
+     *
+     * @param pending elementos pendientes del recorrido
+     * @param caller contexto de identidad del solicitante
+     * @param tree vista de la jerarquía de directorios
+     * @param directory directorio del recorrido
+     * @param depth profundidad relativa del recorrido
+     */
     private static void pushChildren(ArrayDeque<Listed> pending, Caller caller, DirectoryHierarchy tree,
                                      int directory, int depth) {
         var children = new ArrayList<Listed>();
@@ -581,14 +1021,21 @@ public final class OperationalFileSystem implements AutoCloseable {
             children.add(listed(caller, tree, depth, entry.name(), tree.active(entry.child()), false));
         }
         children.sort(Comparator.comparingInt((Listed item) -> typeOrder(item.fcb())).thenComparing(Listed::name));
-        // The stack pops the first sorted child first.
+        // La pila extrae primero el primer hijo ordenado.
         for (Listed child : children.reversed()) pending.push(child);
     }
 
     /**
-     * Removes a file, link or empty directory; with recursive also a nonempty directory. A final
-     * segment containing * or ? is a case-sensitive glob over its parent (r+x). Every match and
-     * every resource below it is checked before anything changes; then all removals commit once.
+     * Prevalida los destinos y confirma su eliminación conjunta. Expande el glob final distinguiendo
+     * mayúsculas y exige r+x en el padre. Comprueba todos los destinos antes del único Commit. Los
+     * directorios no vacíos requieren recursión.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param pathOrPattern ruta con posible glob en su último componente
+     * @param recursive indica si se incluyen descendientes
+     * @param inUse handles y CWD que protegen recursos en uso
+     * @throws IOException si falla la operación de entrada o salida
      */
     public void remove(Actor actor, int cwd, String pathOrPattern, boolean recursive, InUse inUse)
             throws IOException {
@@ -615,16 +1062,37 @@ public final class OperationalFileSystem implements AutoCloseable {
 
     private record Removal(int parent, DirectoryEntry entry) {}
 
+    /**
+     * Reúne los identificadores protegidos contra movimiento y eliminación.
+     *
+     * @param ids catálogo de usuarios y grupos
+     * @return identificadores protegidos
+     */
     private static Set<Integer> protectedIds(IdentityCatalog ids) {
         var result = new HashSet<>(Set.of(0, 1, 2));
         for (User u : ids.users) if (u != null) result.add(u.home());
         return result;
     }
 
+    /**
+     * Comprueba si el nombre contiene comodines.
+     *
+     * @param name nombre exacto que se procesa
+     * @return true si aparecen comodines en el nombre
+     */
     private static boolean isGlob(String name) {
         return name.indexOf('*') >= 0 || name.indexOf('?') >= 0;
     }
 
+    /**
+     * Expande el segmento final tras autorizar el acceso al padre.
+     *
+     * @param tree vista de la jerarquía de directorios
+     * @param user usuario cuyos permisos se evalúan
+     * @param cwd identificador del directorio de trabajo
+     * @param pathOrPattern ruta con posible glob en su último componente
+     * @return destinos de eliminación
+     */
     private static List<Removal> targets(DirectoryHierarchy tree, User user, int cwd, String pathOrPattern) {
         int slash = pathOrPattern.lastIndexOf('/');
         String last = pathOrPattern.substring(slash + 1);
@@ -645,7 +1113,13 @@ public final class OperationalFileSystem implements AutoCloseable {
         return matches;
     }
 
-    /** * is zero or more characters and ? exactly one; everything else is literal. */
+    /**
+     * Compila los comodines de nombres respetando mayúsculas. El asterisco representa cero o más
+     * caracteres y el signo de interrogación uno. Los demás son literales.
+     *
+     * @param glob patrón del nombre final
+     * @return patrón compilado para el nombre
+     */
     static Pattern globPattern(String glob) {
         var regex = new StringBuilder();
         glob.codePoints().forEach(c -> {
@@ -656,9 +1130,20 @@ public final class OperationalFileSystem implements AutoCloseable {
         return Pattern.compile(regex.toString(), Pattern.DOTALL);
     }
 
+    /**
+     * Recoge el subárbol en postorden para su eliminación.
+     *
+     * @param tree vista de la jerarquía de directorios
+     * @param user usuario cuyos permisos se evalúan
+     * @param root raíz del recorrido
+     * @param recursive indica si se incluyen descendientes
+     * @param protectedIds identificadores protegidos
+     * @param inUse handles y CWD que protegen recursos en uso
+     * @param removals recursos preparados para eliminación
+     */
     private static void collectPostorder(DirectoryHierarchy tree, User user, Removal root, boolean recursive,
                                          Set<Integer> protectedIds, InUse inUse, List<Removal> removals) {
-        // Each frame is visited twice: first to push its children, then to emit it after them.
+        // La primera visita apila hijos y la segunda emite el padre después de ellos.
         record Frame(Removal removal, boolean expanded) {}
         var pending = new ArrayDeque<Frame>();
         pending.push(new Frame(root, false));
@@ -677,15 +1162,21 @@ public final class OperationalFileSystem implements AutoCloseable {
             List<DirectoryEntry> children = tree.entries(resource.id());
             if (children.isEmpty()) continue;
             if (!recursive) throw new DirectoryHierarchy.NotEmpty();
-            // Removing the contents lists the directory (r+x) and changes its entries (w+x).
+            // Eliminar el contenido exige r+x para enumerarlo y w+x para modificar las entradas.
             user.require(resource, 7);
             for (DirectoryEntry child : children) pending.push(new Frame(new Removal(resource.id(), child), false));
         }
     }
 
     /**
-     * Renames or moves a resource without overwriting. An existing destination directory receives
-     * the source name. The FCB, its content, open handles and CWDs that reference it are preserved.
+     * Mueve o renombra el recurso conservando su FCB. Un directorio de destino existente recibe el
+     * nombre de origen. Conserva FCB, contenido, handles y CWD y rechaza sobrescrituras.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param source origen de la operación
+     * @param destination destino de la operación
+     * @throws IOException si falla la operación de entrada o salida
      */
     public void move(Actor actor, int cwd, String source, String destination) throws IOException {
         synchronized (storage) {
@@ -720,20 +1211,36 @@ public final class OperationalFileSystem implements AutoCloseable {
     }
 
     /**
-     * Returns the resource a destination names, or null when only its final component is missing.
-     * A destination link is the existing resource itself, even when dangling.
+     * Resuelve el destino existente del movimiento. Devuelve null sólo si falta el componente final.
+     * Un link de destino existente cuenta como recurso incluso si está roto.
+     *
+     * @param tree vista de la jerarquía de directorios
+     * @param user usuario cuyos permisos se evalúan
+     * @param cwd identificador del directorio de trabajo
+     * @param destination destino de la operación
+     * @return FCB del recurso
      */
     private static Fcb existingDestination(DirectoryHierarchy tree, User user, int cwd, String destination) {
         try {
             return tree.resolveAuthorized(cwd, destination, NO_FOLLOW_FINAL_LINK, user).resource();
         } catch (DirectoryHierarchy.MissingEntry missing) {
-            // Rethrows when an intermediate component is the one missing.
+            // Propaga el fallo si falta un componente intermedio.
             tree.resolveAuthorized(cwd, destination, RESOLVE_PARENT, user);
             return null;
         }
     }
 
-    /** Exact-name search below a directory; reads no file content and never follows links. */
+    /**
+     * Busca coincidencias exactas en los subárboles accesibles. Busca el nombre exacto sin leer
+     * contenido ni seguir links.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param name nombre exacto que se procesa
+     * @param path ruta virtual del recurso
+     * @return coincidencias y subárboles omitidos
+     * @throws IOException si falla la operación de entrada o salida
+     */
     public Search whereis(Actor actor, int cwd, String name, String path) throws IOException {
         DirectoryEntry.validateName(name);
         synchronized (storage) {
@@ -761,11 +1268,18 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
-    // ---- FS-F09 links and permissions ----------------------------------------------------
+    // FS-F09 — Links y permisos.
 
     /**
-     * Creates a symbolic link that stores target exactly as given. A relative target is resolved
-     * from the link's own directory. At creation it must name a regular file the caller can read.
+     * Crea un symbolic link con destino de archivo autorizado. Almacena literalmente el destino. Si
+     * es relativo se resuelve desde el padre del link y al crearlo debe designar un archivo regular
+     * legible.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param target destino solicitado
+     * @param linkPath ruta del nuevo symbolic link
+     * @throws IOException si falla la operación de entrada o salida
      */
     public void link(Actor actor, int cwd, String target, String linkPath) throws IOException {
         if (target.endsWith("/")) throw new DirectoryHierarchy.InvalidType();
@@ -787,7 +1301,17 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
-    /** Sets the two-digit mode of the resource a path names, following a final link. Root or owner. */
+    /**
+     * Modifica los bits de permiso tras comprobar la autorización. Sólo el propietario o root puede
+     * cambiar el modo. Se sigue el link final.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param mode máscara de permisos de propietario y grupo
+     * @param path ruta virtual del recurso
+     * @throws IOException si falla la operación de entrada o salida
+     * @throws IllegalArgumentException si los datos no cumplen las restricciones de la operación
+     */
     public void changeMode(Actor actor, int cwd, int mode, String path) throws IOException {
         if (mode < 0 || mode > 077) throw new IllegalArgumentException("Invalid mode");
         synchronized (storage) {
@@ -800,8 +1324,16 @@ public final class OperationalFileSystem implements AutoCloseable {
     }
 
     /**
-     * Root-only owner change; a link is changed itself, never followed. With recursive every
-     * resource below a directory changes too. Any protected resource rejects the whole operation.
+     * Cambia el propietario tras verificar privilegios y protecciones. Sólo root puede cambiar el
+     * propietario. Opera sobre el link y prevalida todo el subárbol para detectar recursos
+     * protegidos.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param username nombre de cuenta
+     * @param path ruta virtual del recurso
+     * @param recursive indica si se incluyen descendientes
+     * @throws IOException si falla la operación de entrada o salida
      */
     public void changeOwner(Actor actor, int cwd, String username, String path, boolean recursive)
             throws IOException {
@@ -822,8 +1354,16 @@ public final class OperationalFileSystem implements AutoCloseable {
     }
 
     /**
-     * Group change by root, or by the owner of every affected resource to one of the owner's own
-     * groups (primary or users). Links are not followed. Only /, /root and /user keep a fixed group.
+     * Cambia el grupo tras verificar las reglas de pertenencia. Root puede elegir cualquier grupo
+     * activo. El propietario debe poseer cada recurso y pertenecer al grupo elegido. Se preserva el
+     * grupo fijo de /, /root y /user.
+     *
+     * @param actor identidad autenticada del solicitante
+     * @param cwd identificador del directorio de trabajo
+     * @param groupName nombre del grupo
+     * @param path ruta virtual del recurso
+     * @param recursive indica si se incluyen descendientes
+     * @throws IOException si falla la operación de entrada o salida
      */
     public void changeGroup(Actor actor, int cwd, String groupName, String path, boolean recursive)
             throws IOException {
@@ -844,7 +1384,17 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
-    /** The resource a path names (a link itself) and, when recursive, everything below it. */
+    /**
+     * Reúne los recursos afectados sin seguir links durante la recursión. Incluye el recurso mismo y
+     * sus descendientes si se pidió recursión. No sigue links.
+     *
+     * @param tree vista de la jerarquía de directorios
+     * @param user usuario cuyos permisos se evalúan
+     * @param cwd identificador del directorio de trabajo
+     * @param path ruta virtual del recurso
+     * @param recursive indica si se incluyen descendientes
+     * @return registros afectados
+     */
     private static List<Fcb> affected(DirectoryHierarchy tree, User user, int cwd, String path, boolean recursive) {
         Fcb start = tree.resolveAuthorized(cwd, path, NO_FOLLOW_FINAL_LINK, user).resource();
         var result = new ArrayList<Fcb>();
@@ -854,20 +1404,35 @@ public final class OperationalFileSystem implements AutoCloseable {
             Fcb fcb = pending.pop();
             result.add(fcb);
             if (!recursive || fcb.type() != Fcb.Type.DIRECTORY) continue;
-            // Enumerating a directory lists it (r) and traverses it (x).
+            // Enumerar exige Read y atravesar exige Execute.
             user.require(fcb, 5);
             for (DirectoryEntry entry : tree.entries(fcb.id())) pending.push(tree.active(entry.child()));
         }
         return result;
     }
 
+    /**
+     * Construye el FCB con los atributos actualizados.
+     *
+     * @param fcb registro del recurso
+     * @param mode máscara de permisos de propietario y grupo
+     * @param owner propietario del recurso
+     * @param group grupo asociado
+     * @return FCB del recurso
+     */
     private static Fcb withAttributes(Fcb fcb, int mode, int owner, int group) {
-        // Metadata-only change: the modification time records content changes only.
+        // Una modificación exclusiva de metadata conserva el timestamp de contenido.
         return new Fcb(fcb.type(), mode, fcb.id(), owner, group, fcb.parent(), fcb.firstIndex(), fcb.size(),
                 fcb.created(), fcb.modified());
     }
 
-    /** Stages every FCB in one transaction and commits only if the result still mounts. */
+    /**
+     * Confirma juntos los cambios de atributos preparados. Prepara los FCB en una transacción y
+     * confirma tras validar el estado candidato.
+     *
+     * @param updated registros con los atributos nuevos
+     * @throws IOException si falla la operación de entrada o salida
+     */
     private void commitAttributes(List<Fcb> updated) throws IOException {
         try (var tx = storage.begin()) {
             for (Fcb fcb : updated) tx.record(fcb.id(), fcb);
@@ -876,15 +1441,34 @@ public final class OperationalFileSystem implements AutoCloseable {
         }
     }
 
+    /**
+     * Busca un usuario activo por su nombre.
+     *
+     * @param ids catálogo de usuarios y grupos
+     * @param name nombre exacto que se procesa
+     * @return registro del usuario
+     */
     private static User userNamed(IdentityCatalog ids, String name) {
         for (User u : ids.users) if (u != null && u.name().equals(name)) return u;
         throw new DirectoryHierarchy.MissingEntry();
     }
 
+    /**
+     * Busca un grupo activo por su nombre.
+     *
+     * @param ids catálogo de usuarios y grupos
+     * @param name nombre exacto que se procesa
+     * @return registro del grupo
+     */
     private static Group groupNamed(IdentityCatalog ids, String name) {
         for (Group g : ids.groups) if (g != null && g.name().equals(name)) return g;
         throw new DirectoryHierarchy.MissingEntry();
     }
 
+    /**
+     * Cierra el File System y su autoridad de almacenamiento.
+     *
+     * @throws IOException si falla la operación de entrada o salida
+     */
     @Override public void close() throws IOException { storage.close(); }
 }

@@ -11,15 +11,8 @@ real de bloques, Indexed Allocation, File Control Blocks, jerarquías de directo
 permisos, sesiones concurrentes y persistencia sobre un Virtual Disk binario.
 
 ![Java 25](https://img.shields.io/badge/JAVA-25-2F80ED?style=for-the-badge&logo=openjdk&logoColor=white)
-![JLine](https://img.shields.io/badge/JLINE-3.30.6-00B4D8?style=for-the-badge)
 ![Maven](https://img.shields.io/badge/MAVEN-WRAPPER-C71A36?style=for-the-badge&logo=apachemaven&logoColor=white)
 ![JUnit 5](https://img.shields.io/badge/JUNIT%205-TESTING-25A162?style=for-the-badge&logo=junit5&logoColor=white)
-![GitHub Actions](https://img.shields.io/badge/GITHUB_ACTIONS-CI-2088FF?style=for-the-badge&logo=githubactions&logoColor=white)
-
-![Allocation](https://img.shields.io/badge/Allocation-Indexed-805AD5?style=flat-square)
-![Storage](https://img.shields.io/badge/Storage-Binary%20.fs-0D9488?style=flat-square)
-![Roadmap](https://img.shields.io/badge/Roadmap-13%2F13%20implementadas-238636?style=flat-square)
-![Tests](https://img.shields.io/badge/Local%20baseline-1458%20tests%20PASS-238636?style=flat-square)
 
 [Operating System Simulator](README.md) · [Documentación técnica](docs/filesystem/README.md) · [Guion de demostración](docs/filesystem/demo.md)
 
@@ -189,7 +182,7 @@ Operating_System_Simulator/
 - Snapshots acotados, separación entre datos y presentación, y pruebas deterministas para condiciones de concurrencia.
 - Documentación interna en español mediante encabezados de archivo y Javadoc, conservando la terminología técnica en inglés.
 
-### Decisiones arquitectónicas (D01–D06)
+### Decisiones arquitectónicas
 
 | ID | Decisión | Resultado |
 |---|---|---|
@@ -495,7 +488,6 @@ Las continuaciones obsoletas se rechazan ante cambios relevantes de jerarquía o
 | **Surefire / Failsafe** | Ejecución de suites unitarias y de integración. |
 | **Git / GitHub** | Version control, branches y Pull Requests. |
 | **GitHub Actions** | Continuous Integration en Ubuntu y Windows. |
-| **IntelliJ IDEA** | Entorno de desarrollo utilizado durante el proyecto. |
 
 ### Requisitos para ejecutar
 
@@ -521,11 +513,6 @@ git clone https://github.com/RaJami1205/Operating_System_Simulator.git
 cd Operating_System_Simulator
 java --version
 ```
-
-> [!IMPORTANT]
-> Utiliza una branch que contenga el Proyecto III. Durante el cierre documental, el desarrollo
-> funcional está integrado en `dev`; si `main` todavía no contiene el release, ejecuta
-> `git switch dev` antes de construir. Una vez publicado el release, basta la branch estable.
 
 ### 2. Compilar, probar y generar la distribución
 
